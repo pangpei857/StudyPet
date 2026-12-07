@@ -6,6 +6,7 @@ import time
 
 from .face_tracking import PrimaryFaceTracker
 from .perception import Box
+from .person_tracking import PrimaryPersonTracker, scope_interaction
 
 
 OBJECT_INTERVAL_SECONDS = 1 / 3
@@ -81,6 +82,21 @@ class CapturedFrame:
     original_image: object | None = None
 
 
+@dataclass(frozen=True)
+class ObjectResult:
+    timestamp: float
+    phones: tuple
+    elapsed_ms: float
+    fps: float
+    persons: tuple | None
+    primary_person: int | None
+    person_state: str | None
+    primary_id: int | None
+    body_points: tuple
+    body_ms: float
+    torso_colours: object | None = None
+
+
 class LatestFrames:
     """One shared frame, overwritten by capture while inference is busy."""
     def __init__(self):
@@ -116,12 +132,13 @@ class RateMeter:
 
 class ParallelAnalysis:
     """Independent face/hand (15 Hz) and object/body (3 Hz) consumers."""
-    def __init__(self,frames,features,phone,stop,emit,*,body=None,head=None):
+    def __init__(self,frames,features,phone,stop,emit,*,body=None,head=None,relock=None):
         self.frames=frames;self.features=features;self.phone=phone
         self.stop=stop;self.emit=emit;self.phone_lock=threading.Lock()
         self.phone_result=None;self.threads=[]
         self.body = body
         self.head = head
+        self.relock = relock
 
     def start(self):
         for name,target in (('vision-face-hand',self.face_loop),('vision-phone',self.phone_loop)):
@@ -137,25 +154,37 @@ class ParallelAnalysis:
 
     def phone_loop(self):
         sequence=0;rate=RateMeter();smoother=PhoneTemporalSmoother()
+        tracker = PrimaryPersonTracker()
+        session_id = 1
         while not self.stop.is_set():
             frame=self.frames.next(sequence,self.stop)
             if frame is None:continue
+            if self.relock is not None and self.relock.is_set():
+                self.relock.clear()
+                tracker = PrimaryPersonTracker()
+                smoother = PhoneTemporalSmoother()
+                session_id += 1
+                with self.phone_lock:self.phone_result=None
             sequence=frame.sequence;started=time.monotonic()
+            state = primary = None
             if hasattr(self.phone,'detect_objects'):
-                if frame.original_image is None:
-                    phones,persons=self.phone.detect_objects(frame.image)
-                else:
-                    phones,persons=self.phone.detect_objects(frame.image,original_image=frame.original_image)
+                def select_person(persons):
+                    nonlocal state, primary
+                    state, primary = tracker.update(frame.image, persons, frame.timestamp)
+                    return persons[primary] if primary is not None else None
+
+                phones, persons = self.phone.detect_objects(frame.image, original_image=frame.original_image,
+                                                            select_person=select_person)
             else:phones,persons=self.phone.detect(frame.image),None
             phones = smoother.update(phones, frame.timestamp)
             object_finished = time.monotonic()
             body_points, body_ms = (), 0.
-            # Run pose on the exact frame that produced the person crop. A
-            # crowded frame never gets assigned an arbitrary student's skeleton.
-            if self.body is not None and persons and len(persons) == 1 and not self.stop.is_set():
-                body_points = self.body.estimate(frame.image, persons[0])
+            if self.body is not None and primary is not None and not self.stop.is_set():
+                body_points = self.body.estimate(frame.image, persons[primary])
                 body_ms = (time.monotonic() - object_finished) * 1000
-            result=(frame.timestamp,phones,(object_finished-started)*1000,rate.tick(started),persons,body_points,body_ms)
+            result = ObjectResult(frame.timestamp, phones, (object_finished-started)*1000,
+                                  rate.tick(started), persons, primary, state,
+                                  session_id if tracker.box is not None else None, body_points, body_ms, tracker.colours)
             with self.phone_lock:self.phone_result=result
             self.stop.wait(max(0.,OBJECT_INTERVAL_SECONDS-(time.monotonic()-started)))
 
@@ -166,16 +195,34 @@ class ParallelAnalysis:
             frame=self.frames.next(sequence,self.stop)
             if frame is None:continue
             sequence=frame.sequence;started=time.monotonic()
-            _,observation=self.features.analyze_features(frame.image,frame.timestamp)
             with self.phone_lock:phone=self.phone_result
+            if phone is not None and phone.timestamp > frame.timestamp:
+                phone = None
             values={'asynchronous':True,'face_fps':rate.tick(started),'phone_fresh':phone is not None}
+            if hasattr(self.phone, 'detect_objects'):
+                values['person_state'] = 'waiting'
             if phone is not None:
-                values.update(phone_timestamp=phone[0],phones=phone[1],phone_ms=phone[2],phone_fps=phone[3])
-                if len(phone)>4 and phone[4] is not None:values.update(persons=phone[4],person_fresh=True)
-                if len(phone)>6:values.update(body_points=phone[5],body_ms=phone[6])
+                values.update(phone_timestamp=phone.timestamp, phones=phone.phones,
+                              phone_ms=phone.elapsed_ms, phone_fps=phone.fps)
+                if phone.persons is not None:
+                    values.update(persons=phone.persons, person_fresh=True, person_state=phone.person_state,
+                                  primary_person=phone.primary_person, primary_id=phone.primary_id,
+                                  body_points=phone.body_points, body_ms=phone.body_ms)
+            if (phone is not None and phone.primary_person is not None
+                    and 0 <= frame.timestamp - phone.timestamp <= PrimaryPersonTracker.MAX_GAP):
+                # Keep the locked primary body alive between 3 Hz object updates
+                # so face tracking continues smoothly; old phones and pose still expire.
+                values['torso_verified'] = True
+            # Always feed the consistent full frame to MediaPipe RunningMode.VIDEO
+            # so internal video tracking never resets from jittering person crops.
+            _,observation=self.features.analyze_features(frame.image,frame.timestamp)
             observation=replace(observation,**values).freshened(time.monotonic())
             observation=tracker.update(observation)
+            if observation.person_state is not None:
+                observation = scope_interaction(observation)
             if self.head is not None:
+                if not observation.has_primary:
+                    head_result = None
                 if (observation.has_primary and observation.frame_ok
                         and started-last_head_attempt>=OBJECT_INTERVAL_SECONDS):
                     last_head_attempt=started

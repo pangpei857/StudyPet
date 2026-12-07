@@ -1,4 +1,4 @@
-# EmoPet · 猫咪学习搭子
+# StudyPet · 猫咪学习搭子
 
 Momo 是一只住在 Windows 桌面上的学习搭子。点小猫脚下的「开始专注」，写下这轮要做的事。休息时，它会慢慢蜷起来睡觉。想记件小事，也可以点「聊天」，直接说「30 分钟后提醒我喝水」。专注计时、待办和基础聊天开箱即可使用。
 
@@ -10,10 +10,10 @@ Windows 64 位用户任选一种方式即可。两种版本都已包含 Python�
 
 | 下载 v1.0.0 | 启动方式 |
 | --- | --- |
-| [Windows 安装包 · 364 MiB](https://github.com/pangpei857/EmoPet/releases/download/v1.0.0/MomoStudyPet-Setup.exe) | 双击运行中文安装向导，可选择安装位置、桌面快捷方式和开机自启。 |
-| [绿色便携版 · 392 MiB](https://github.com/pangpei857/EmoPet/releases/download/v1.0.0/MomoStudyPet-Portable-win64.zip) | 完整解压 ZIP，打开 `Momo` 文件夹，双击 `Momo.exe`。移动时请一起移动同目录的 `_internal`。 |
+| [Windows 安装包 · 364 MiB](https://github.com/pangpei857/StudyPet/releases/download/v1.0.0/MomoStudyPet-Setup.exe) | 双击运行中文安装向导，可选择安装位置、桌面快捷方式和开机自启。 |
+| [绿色便携版 · 392 MiB](https://github.com/pangpei857/StudyPet/releases/download/v1.0.0/MomoStudyPet-Portable-win64.zip) | 完整解压 ZIP，打开 `Momo` 文件夹，双击 `Momo.exe`。移动时请一起移动同目录的 `_internal`。 |
 
-找不到小猫时，单击 Windows 系统托盘中的猫咪图标即可找回。要彻底退出，请使用托盘菜单。[所有发布版本](https://github.com/pangpei857/EmoPet/releases)
+找不到小猫时，单击 Windows 系统托盘中的猫咪图标即可找回。要彻底退出，请使用托盘菜单。[所有发布版本](https://github.com/pangpei857/StudyPet/releases)
 
 ## 和 Momo 学一轮
 
@@ -37,6 +37,10 @@ Windows 64 位用户任选一种方式即可。两种版本都已包含 Python�
 | 叹气检测 | 在陪伴设置里开启麦克风检测。Surround Sound 在本机分析声音，可调整灵敏度，也可录入个人叹气样本。 |
 | QQ 音乐 | 开启音乐联动并用 QQ 音乐播放歌曲，小猫旁的音乐条可以显示曲目信息、暂停或切歌。 |
 
+### 多人入镜时如何切换主用户
+
+当前 `main` 分支支持主用户跟踪，可按下方「从源码运行」体验。开启摄像头时，先让学习者单独入镜，或坐在镜头前景。预览会标出主用户和次要用户，Momo 根据主用户的手机使用、表情和姿态给出提醒。有人从镜头前经过、遮挡主用户时，Momo 会暂缓使用归属不清的信号。换人学习时，让新用户坐到镜头前，再点「重新锁定」。
+
 ## 本地数据
 
 配置、专注记录、待办、聊天、长期记忆、语音模型及日志保存在 `%LOCALAPPDATA%\Momo\MomoStudyPet\`。可以把这个路径粘贴到资源管理器地址栏打开。安装版和便携版在同一 Windows 账户下共用这些数据，卸载时默认保留。
@@ -48,8 +52,8 @@ Windows 64 位用户任选一种方式即可。两种版本都已包含 Python�
 在 Windows 上安装 **64 位 Python 3.12**。在 PowerShell 中克隆仓库、创建虚拟环境并启动程序。
 
 ```powershell
-git clone https://github.com/pangpei857/EmoPet.git
-cd EmoPet
+git clone https://github.com/pangpei857/StudyPet.git
+cd StudyPet
 py -3.12 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements-dev.txt
 .\.venv\Scripts\python.exe main.py

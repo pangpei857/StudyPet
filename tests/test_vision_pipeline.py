@@ -4,8 +4,11 @@ import unittest
 from unittest.mock import Mock, patch
 from math import floor
 
+import numpy as np
+
 from study_pet.perception import Box,FaceFeatures,Observation
-from study_pet.vision_pipeline import CapturedFrame,LatestFrames,ParallelAnalysis,PhoneTemporalSmoother
+from study_pet.vision import PhoneDetector
+from study_pet.vision_pipeline import CapturedFrame,LatestFrames,ObjectResult,ParallelAnalysis,PhoneTemporalSmoother
 
 
 class PipelineTests(unittest.TestCase):
@@ -59,14 +62,17 @@ class PipelineTests(unittest.TestCase):
     def test_body_receives_the_same_single_person_frame_and_expires_with_it(self):
         person = Box(.2,.15,.8,.88,.94)
         pose = tuple((.5,.5,.9) for _ in range(17))
-        image = object()
+        image = np.full((80, 100, 3), 90, dtype=np.uint8)
         original = object()
         estimator = Mock()
         estimator.estimate.return_value = pose
         for people in ((person,), (person, person)):
             with self.subTest(people=len(people)):
-                detector = Mock()
-                detector.detect_objects.return_value = (), people
+                detector = PhoneDetector.__new__(PhoneDetector)
+                detector._detect_frame = Mock(return_value=((), people))
+                detector.slice_phones = True
+                detector.slice_budget = None
+                detector._phones_with_slice = Mock(return_value=())
                 stop = Mock()
                 stop.is_set.side_effect = (False, False, True) if len(people)==1 else (False, True)
                 frames = Mock()
@@ -74,14 +80,15 @@ class PipelineTests(unittest.TestCase):
                 estimator.reset_mock()
                 pipeline = ParallelAnalysis(frames,None,detector,stop,Mock(),body=estimator)
                 pipeline.phone_loop()
+                detector._detect_frame.assert_called_once_with(image)
                 if len(people) == 1:
-                    detector.detect_objects.assert_called_once_with(image,original_image=original)
+                    detector._phones_with_slice.assert_called_once_with(original, person, ())
                     estimator.estimate.assert_called_once_with(image,person)
-                    self.assertEqual(pipeline.phone_result[5],pose)
+                    self.assertEqual(pipeline.phone_result.body_points,pose)
                 else:
-                    detector.detect_objects.assert_called_once_with(image)
+                    detector._phones_with_slice.assert_not_called()
                     estimator.estimate.assert_not_called()
-                    self.assertEqual(pipeline.phone_result[5],())
+                    self.assertEqual(pipeline.phone_result.body_points,())
         observation = Observation(10.1,phone_timestamp=10.,asynchronous=True,
                                   person_fresh=True,persons=(person,),body_points=pose)
         self.assertEqual(observation.freshened(10.2).body_points,pose)
@@ -102,7 +109,7 @@ class PipelineTests(unittest.TestCase):
                 if self.sequence>=41:event.set();return None
                 t=round(self.sequence*.1,2);self.sequence+=1;clock.value=t+.02
                 stamp=max(0.,floor((t-.14)*3)/3)
-                pipeline.phone_result=(stamp,(device(stamp),),140.,3.)
+                pipeline.phone_result=ObjectResult(stamp,(device(stamp),),140.,3.,None,None,None,None,(),0.)
                 main=Box(.25,.05,.65,.4);p=device(t)
                 faces=(main,Box(p.x1+.02,.47,p.x1+.07,.53)) if t>=.8 else (main,)
                 features=tuple(FaceFeatures(b,(('browDownLeft',.1 if j==0 else .99),
@@ -121,6 +128,32 @@ class PipelineTests(unittest.TestCase):
         self.assertTrue(all(o.has_primary and o.primary_face==0 and o.brow_score==.1 for o in resolved))
         self.assertTrue(all(o.phone_timestamp is not None and o.phone_fresh for o in resolved))
 
+    def test_larger_passerby_does_not_take_over_pose_or_phone_slice(self):
+        owner = Box(.05, .05, .40, .85)
+        passer = Box(.50, .01, .99, .99)
+        image = np.full((90, 160, 3), 100, np.uint8)
+        detector = PhoneDetector.__new__(PhoneDetector)
+        detector._detect_frame = Mock(side_effect=[((), (owner,)), ((), (passer, owner))])
+        detector.slice_phones = True
+        detector.slice_budget = None
+        detector._phones_with_slice = Mock(return_value=())
+        pose = Mock()
+        stop = threading.Event()
+        frames = Mock()
+        captures = iter([CapturedFrame(1, 1., image), CapturedFrame(2, 1.33, image)])
+        def next_frame(after, event):
+            capture = next(captures, None)
+            if capture is None:
+                event.set()
+            return capture
+        frames.next.side_effect = next_frame
+        pipeline = ParallelAnalysis(frames, None, detector, stop, Mock(), body=pose)
+        with patch.object(stop, 'wait'):
+            pipeline.phone_loop()
+        self.assertEqual([args[0][1] for args in pose.estimate.call_args_list], [owner, owner])
+        self.assertEqual([args[0][1] for args in detector._phones_with_slice.call_args_list], [owner, owner])
+        self.assertEqual(pipeline.phone_result.primary_person, 1)
+
     def test_phone_temporal_smoother_bridges_single_dropout_and_expires_after_two(self):
         smoother = PhoneTemporalSmoother()
         p1 = Box(.40, .50, .52, .72, .80)
@@ -136,6 +169,43 @@ class PipelineTests(unittest.TestCase):
         # Second consecutive miss expires the held phone immediately
         out4 = smoother.update((), 2.00)
         self.assertEqual(out4, ())
+
+
+    def test_relock_event_resets_primary_session_and_locks_new_user(self):
+        owner = Box(.05, .10, .42, .95)
+        other = Box(.55, .10, .92, .95)
+        image = np.full((100, 160, 3), 100, np.uint8)
+        detector = PhoneDetector.__new__(PhoneDetector)
+        detector._detect_frame = Mock(side_effect=[((), (owner,)), ((), (other,))])
+        detector.slice_phones = False
+        detector.slice_budget = None
+        stop = threading.Event()
+        relock = threading.Event()
+        frames = Mock()
+        captures = iter([CapturedFrame(1, 1., image), CapturedFrame(2, 1.4, image)])
+        seen = []
+
+        def next_frame(after, event):
+            capture = next(captures, None)
+            if capture is None:
+                event.set()
+                return None
+            if capture.sequence == 2:
+                relock.set()
+            return capture
+
+        frames.next.side_effect = next_frame
+        pipeline = ParallelAnalysis(frames, None, detector, stop, Mock(), relock=relock)
+        original_wait = stop.wait
+
+        def record_wait(delay):
+            seen.append((pipeline.phone_result.primary_id, pipeline.phone_result.primary_person))
+            return False
+
+        with patch.object(stop, 'wait', side_effect=record_wait):
+            pipeline.phone_loop()
+        self.assertEqual(seen, [(1, 0), (2, 0)])
+        self.assertFalse(relock.is_set())
 
 
 if __name__=='__main__':unittest.main()

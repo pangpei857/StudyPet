@@ -24,7 +24,7 @@ class VisionController(QObject):
     def __init__(self,parent=None):
         super().__init__(parent)
         self.context=mp.get_context('spawn')
-        self.process=None;self.queue=None;self.preview_queue=None;self.stop_event=None
+        self.process=None;self.queue=None;self.preview_queue=None;self.stop_event=None;self.relock_event=None
         self.scanner=None;self.scan_queue=None;self.scan_started=0.
         self.state='off';self.message='摄像头已关闭';self._stopping_since=None
         self._last_frame=None;self._started_at=None;self._terminal_message=False
@@ -69,13 +69,13 @@ class VisionController(QObject):
     def _open_next(self):
         source,backend,native_format=self._pending_sources.popleft()
         self.queue=self.context.Queue(maxsize=8);self.preview_queue=self.context.Queue(maxsize=2)
-        self.stop_event=self.context.Event()
+        self.stop_event=self.context.Event();self.relock_event=self.context.Event()
         self._stopping_since=None;self._last_frame=None;self._started_at=time.monotonic();self._terminal_message=False
         self._last_observation=None;self._ready_at=None
         self._first_frame=None;self._analysis_message=None;self._user_stop=False
         self.process=self.context.Process(target=capture_loop,
             args=(self.queue,self.stop_event,source,backend,self.preview_queue),
-            kwargs={'native_format':native_format, 'model_profile':self._model_profile},daemon=True)
+            kwargs={'native_format':native_format, 'model_profile':self._model_profile, 'relock':self.relock_event},daemon=True)
         if self._video_mode:message='正在打开本地视频…'
         elif native_format and backend!=1400:message='正在用摄像头默认格式重试…'
         elif native_format and self.state=='starting':message='正在尝试兼容采集方式…'
@@ -85,9 +85,15 @@ class VisionController(QObject):
         except Exception:
             logging.exception('Could not spawn local vision worker')
             self.process=None;self.close_queue(self.queue);self.close_queue(self.preview_queue)
-            self.queue=None;self.preview_queue=None;self.stop_event=None;self._pending_sources.clear()
+            self.queue=None;self.preview_queue=None;self.stop_event=None;self.relock_event=None;self._pending_sources.clear()
             self.set_state('error','无法启动识别进程，请重试。');return False
         self.timer.start(30);return True
+
+    def relock(self):
+        if self.relock_event is not None and self.state=='running':
+            self.relock_event.set()
+            return True
+        return False
 
     def stop(self):
         self._pending_sources.clear();self._user_stop=True
@@ -179,7 +185,7 @@ class VisionController(QObject):
                     self._fail_attempt('采集进程在返回画面前结束。请检查设备并重试。' if self._first_frame is None else
                                        '识别进程已结束，请重新开启。',now,retry=self._first_frame is None)
                 self.process.join(.1);self._safe_close_process(self.process);self.process=None
-                self.close_queue(self.queue);self.queue=None;self.stop_event=None
+                self.close_queue(self.queue);self.queue=None;self.stop_event=None;self.relock_event=None
                 self.close_queue(self.preview_queue);self.preview_queue=None
                 self._stopping_since=None
                 if self._user_stop:self.set_state('off','摄像头已关闭')
@@ -212,4 +218,4 @@ class VisionController(QObject):
         self.process=None;self.scanner=None
         self.close_queue(self.queue);self.close_queue(self.scan_queue)
         self.close_queue(self.preview_queue)
-        self.queue=None;self.preview_queue=None;self.scan_queue=None;self.stop_event=None
+        self.queue=None;self.preview_queue=None;self.scan_queue=None;self.stop_event=None;self.relock_event=None

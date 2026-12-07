@@ -124,19 +124,33 @@ class BehaviorTracker:
     def _presence(self,o):
         if not o.frame_ok or not o.face_fresh:
             self.no_person_since=None;return 'unknown','画面质量不足或结果过期'
-        if o.user_state=='multiple':
+        if o.person_state is not None:
+            if o.primary_body is not None:
+                self.person_anchor = o.primary_body
+                self.person_anchor_seen = o.timestamp
+                self.no_person_since = None
+                self.away_confirmed = False
+                return 'present', '已跟踪到主用户人体'
+            if not o.person_fresh or o.person_state != 'missing':
+                self.no_person_since = None
+                return 'unknown', '等待确认主用户人体'
+            if self.person_anchor is not None and any(
+                    self.person_anchor.contains((f.x1+f.x2)/2, (f.y1+f.y2)/2) for f in o.faces):
+                self.no_person_since = None
+                return 'unknown', '原工位仍有人脸，等待确认人体'
+        elif o.user_state=='multiple':
             self.no_person_since=None;self.person_anchor=None;self.person_anchor_seen=None;self.away_confirmed=False
             return 'unknown','多人入镜，无法归属主用户'
-        if o.person_fresh and len(o.persons)>1:
+        elif o.person_fresh and len(o.persons)>1:
             self.no_person_since=None;self.person_anchor=None;self.person_anchor_seen=None;self.away_confirmed=False
             return 'unknown','多个人体候选，暂停工位关联'
-        if o.has_primary:
+        elif o.has_primary:
             face=o.faces[o.primary_face if o.primary_face is not None else 0]
             candidates=[p for p in o.persons if p.contains((face.x1+face.x2)/2,(face.y1+face.y2)/2)]
             if o.person_fresh and len(candidates)==1:
                 self.person_anchor=candidates[0];self.person_anchor_seen=o.timestamp
             self.away_confirmed=False;self.no_person_since=None;return 'present','可靠主用户在画面内'
-        if o.person_fresh and o.persons:
+        elif o.person_fresh and o.persons:
             self.no_person_since=None;self.away_confirmed=False
             if self.person_anchor_seen is None or o.timestamp-self.person_anchor_seen>6.:
                 self.person_anchor=None;self.person_anchor_seen=None
@@ -145,12 +159,13 @@ class BehaviorTracker:
                 if abs((p.x1+p.x2-a.x1-a.x2)/2)<.22 and abs((p.y1+p.y2-a.y1-a.y2)/2)<.25:
                     return 'present','面部不可见，原工位人体仍可关联'
             return 'unknown','检测到人体但无法确认是原工位用户'
-        if o.person_fresh and not o.persons and not o.faces and (self.person_anchor is not None or self.away_confirmed):
+        empty = o.person_state == 'missing' or (not o.persons and not o.faces)
+        if o.person_fresh and empty and (self.person_anchor is not None or self.away_confirmed):
             if self.away_confirmed:return 'away','持续确认原工位无人'
             if self.no_person_since is None:self.no_person_since=o.timestamp
             if o.timestamp-self.no_person_since>=self.settings.presence_seconds:
                 self.away_confirmed=True;self.person_anchor=None;self.person_anchor_seen=None
-                return 'away','连续未检测到原工位的人脸和人体'
+                return 'away','持续未检测到原工位的主用户'
             return 'unknown','正在确认是否离位'
         self.no_person_since=None
         return 'unknown','面部暂不可见，不能直接判断离位'
@@ -364,7 +379,8 @@ class VisualCueTracker:
             self._clear_continuous()
             # Keep accumulating slouch/desk-nap when the student lowers their head onto the desk
             # so the face disappears while single-person shoulders remain clearly dropped.
-            if o.frame_ok and o.person_fresh and len(o.persons) == 1 and shoulder_y is not None and s.neutral_shoulder_y is not None:
+            associated = o.primary_body is not None if o.person_state is not None else len(o.persons) == 1
+            if o.frame_ok and o.person_fresh and associated and shoulder_y is not None and s.neutral_shoulder_y is not None:
                 self._slouch_seconds = prev_slouch
                 _update_slouch(face_hidden=True)
             self.latest = VisualCueSnapshot(

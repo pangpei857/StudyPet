@@ -156,6 +156,16 @@ class Observation:
     head_roll: float | None = None
     head_timestamp: float | None = None
     head_ms: float = 0.0
+    person_state: str | None = None
+    primary_person: int | None = None
+    torso_verified: bool = False
+
+    @property
+    def primary_body(self):
+        if ((self.person_fresh or self.torso_verified) and self.person_state == 'tracked' and self.primary_person is not None
+                and 0 <= self.primary_person < len(self.persons)):
+            return self.persons[self.primary_person]
+        return None
 
     @property
     def user_state(self):
@@ -166,6 +176,7 @@ class Observation:
     @property
     def has_primary(self):
         return (self.face_fresh and self.user_state=='single' and
+            (self.person_state is None or self.primary_body is not None) and
             (len(self.faces)==1 if self.face_state is None else
              self.primary_face is not None and 0<=self.primary_face<len(self.faces)))
 
@@ -173,7 +184,7 @@ class Observation:
     def primary_features(self):
         index=self.primary_face if self.face_state is not None else 0
         return (self.face_features[index] if self.has_primary and index is not None
-            and 0<=index<len(self.face_features) else None)
+            and 0<=index<len(self.face_features) and self.face_features[index].box==self.faces[index] else None)
 
     @property
     def brow_reliable(self):
@@ -185,10 +196,11 @@ class Observation:
         if not self.asynchronous:return self
         face_fresh=self.face_fresh and 0<=now-self.timestamp<=.75
         phone_fresh=(self.phone_fresh and self.phone_timestamp is not None
-            and 0<=now-self.phone_timestamp<=.9
-            and abs(self.timestamp-self.phone_timestamp)<=.75)
+            and 0<=now-self.phone_timestamp<=.95
+            and abs(self.timestamp-self.phone_timestamp)<=.85)
         return replace(self,face_fresh=face_fresh,phone_fresh=phone_fresh,
             person_fresh=self.person_fresh and phone_fresh,
+            torso_verified=self.torso_verified and face_fresh and self.frame_ok,
             body_points=self.body_points if self.person_fresh and phone_fresh and self.frame_ok else (),
             brow_valid=self.brow_valid and face_fresh,
             brow_score=self.brow_score if face_fresh else 0.,

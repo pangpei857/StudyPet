@@ -42,8 +42,6 @@ class _Extra:
     away_since: float | None = None
     established_away: bool = False
     attached: bool = False
-    ever_attached: bool = False
-    suspected: bool = False
     last_aligned: float | None = None
 
 
@@ -53,17 +51,17 @@ class FaceDiagnostics:
 
     def record(self,o):
         if o.face_state is None or not math.isfinite(o.timestamp):return
-        key=(o.face_state,o.face_reason,len(o.filtered_faces))
+        key=(o.face_state,o.face_reason,o.person_state,len(o.filtered_faces))
         if key==self._key or o.timestamp-self._last<1.:return
         skew=None if o.phone_timestamp is None or not math.isfinite(o.phone_timestamp) else round((o.timestamp-o.phone_timestamp)*1000)
-        log.info('face_state=%s reason=%s candidates=%d filtered=%d primary=%s phone_skew_ms=%s',
-            o.face_state,o.face_reason,len(o.faces),len(o.filtered_faces),o.primary_id,skew)
+        log.info('face_state=%s reason=%s person_state=%s candidates=%d filtered=%d primary=%s phone_skew_ms=%s',
+            o.face_state,o.face_reason,o.person_state,len(o.faces),len(o.filtered_faces),o.primary_id,skew)
         self._last=o.timestamp;self._key=key
 
 
 class PrimaryFaceTracker:
     ACQUIRE_SECONDS=.35
-    MULTI_CONFIRM_SECONDS=1.
+    BODY_ACQUIRE_SECONDS=.20
     TRACK_TTL=.75
     PHONE_SKEW=.35
 
@@ -73,12 +71,9 @@ class PrimaryFaceTracker:
 
     def reset(self):
         self._box=None;self._seen=None;self._started=None;self._matches=0
-        self._id=None;self._last=None;self._extras=[];self._multiple_since=None
-        self._recover_since=None;self._state='uncertain';self._phone_time=None
-        self._multi_confirmed=False
+        self._id=None;self._last=None;self._extras=[];self._phone_time=None
 
     def _finish(self,o,state,reason,index=None,filtered=()):
-        self._state=state
         feature=(o.face_features[index] if state=='single' and index is not None
             and index<len(o.face_features) and o.face_features[index].box==o.faces[index] else None)
         result=replace(o,face_state=state,face_reason=reason,primary_face=index,
@@ -118,7 +113,6 @@ class PrimaryFaceTracker:
             return False
         track.away_since=None
         if track.established_away:return False
-        track.suspected=True
         phone=max(candidates,key=lambda p:overlap(face,p))
         px,py=center(phone);fx,fy=center(face)
         relative=((fx-phone.x1)/(phone.x2-phone.x1),(fy-phone.y1)/(phone.y2-phone.y1))
@@ -138,65 +132,124 @@ class PrimaryFaceTracker:
             if (o.phone_timestamp-first[0]>=.5 and math.hypot(*delta_phone)>=.02
                 and math.dist(delta_phone,delta_face)<=.015
                 and math.dist(relative,first[5])<=.12):
-                track.attached=True;track.ever_attached=True;return True
+                track.attached=True;return True
         return False
 
-    def update(self,o: Observation):
-        now=o.timestamp
-        if not math.isfinite(now):
-            self.reset();return self._finish(o,'uncertain','invalid_timestamp')
-        if self._last is not None and (now<=self._last or now-self._last>self.TRACK_TTL):self.reset()
-        self._last=now
-        if not o.face_fresh:
-            self.reset();return self._finish(o,'uncertain','stale_face')
-        aligned=self._phone_aligned(o)
-        if self._seen is not None and now-self._seen>self.TRACK_TTL:
-            self._box=None;self._matches=0
-        index=None
-        if self._box is not None:
-            ranked=sorted(((match_score(self._box,b),i) for i,b in enumerate(o.faces)),reverse=True)
-            if ranked and ranked[0][0]>=0 and (len(ranked)==1 or ranked[0][0]-ranked[1][0]>.15):index=ranked[0][1]
-        else:
-            ranked=sorted(((area(b),i) for i,b in enumerate(o.faces) if valid(b) and
-                area(b)>=.008 and .45<=(b.x2-b.x1)/(b.y2-b.y1)<=1.8 and
-                not any(t.ever_attached and now-t.last_seen<=.5 and match_score(t.box,b)>=0 for t in self._extras) and
-                not (aligned and self._inside_phone(b,o.phones))),reverse=True)
-            if ranked and (len(ranked)==1 or ranked[0][0]>=ranked[1][0]*2.5):
-                index=ranked[0][1];self._next_id+=1;self._id=self._next_id
-                self._started=now;self._matches=0
+    def update(self, o: Observation):
+        now = o.timestamp
+        if not math.isfinite(now) or (self._last is not None and now <= self._last):
+            return self._finish(o, 'uncertain', 'invalid_timestamp')
+        self._last = now
+        body_tracking = o.person_state is not None
+        if body_tracking:
+            if o.primary_id != self._id:
+                self._box = None
+                self._seen = None
+                self._started = None
+                self._matches = 0
+                self._extras = []
+            self._id = o.primary_id
+        if not o.face_fresh or not o.frame_ok:
+            return self._finish(o, 'uncertain', 'stale_face')
+        if body_tracking and o.primary_body is None:
+            return self._finish(o, 'uncertain', 'primary_missing' if self._id is not None else 'acquiring_primary')
+
+        aligned = self._phone_aligned(o)
+        tracks = [t for t in self._extras if now - t.last_seen <= .5]
+        recent = self._seen is not None and now - self._seen <= self.TRACK_TTL
+        matched_candidates = []
+        fallback_candidates = []
+        for i, box in enumerate(o.faces):
+            if not valid(box):
+                continue
+            if aligned and self._inside_phone(box, o.phones):
+                continue
+            score = match_score(self._box, box) if recent else -1.
+            if body_tracking:
+                x, y = center(box)
+                person = o.primary_body
+                if not person.contains(x, y, .04) or y > person.y1 + .80 * (person.y2 - person.y1):
+                    continue
+                # A passer-by walking behind the foreground primary user must not
+                # invalidate the primary user's own face.
+                belongs_to_peer = False
+                for j, p in enumerate(o.persons):
+                    if j == o.primary_person or not p.contains(x, y):
+                        continue
+                    if score >= 0:
+                        continue
+                    peer_behind = area(p) < .75 * area(person) or p.y2 < person.y2 - .08
+                    if peer_behind:
+                        if not person.contains(x, y) or area(box) < .025 * area(person):
+                            belongs_to_peer = True
+                            break
+                    else:
+                        belongs_to_peer = True
+                        break
+                if belongs_to_peer:
+                    continue
+            if recent and score >= 0:
+                if any(match_score(t.box, box) >= max(0., score - .12) for t in tracks):
+                    continue
+                matched_candidates.append((score, i))
+            elif body_tracking or (not recent and self._box is None):
+                if area(box) < .005 or not .40 <= (box.x2 - box.x1) / (box.y2 - box.y1) <= 1.9:
+                    continue
+                if any(match_score(t.box, box) >= 0. for t in tracks):
+                    continue
+                fallback_candidates.append((area(box), i))
+
+        index = None
+        if matched_candidates:
+            matched_candidates.sort(reverse=True)
+            if len(matched_candidates) == 1 or matched_candidates[0][0] - matched_candidates[1][0] > .15:
+                index = matched_candidates[0][1]
+        elif fallback_candidates:
+            fallback_candidates.sort(reverse=True)
+            if len(fallback_candidates) == 1 or fallback_candidates[0][0] >= fallback_candidates[1][0] * 1.8:
+                index = fallback_candidates[0][1]
+
         if index is not None:
-            self._box=o.faces[index];self._seen=now;self._matches+=1
-        stable=index is not None and self._matches>=3 and now-self._started>=self.ACQUIRE_SECONDS
-        extras=[(i,b) for i,b in enumerate(o.faces) if i!=index]
-        old_tracks=[t for t in self._extras if now-t.last_seen<=.5];new_tracks=[];filtered=[]
-        for i,box in extras:
-            ranked=sorted(((match_score(t.box,box),j) for j,t in enumerate(old_tracks)),reverse=True)
-            track=old_tracks.pop(ranked[0][1]) if ranked and ranked[0][0]>=0 else _Extra(box,now)
-            track.box=box;track.last_seen=now;track.suspected=False;new_tracks.append(track)
-            attached=index is not None and valid(box) and self._attached(track,box,o,aligned)
-            if stable and attached:filtered.append(i)
-        self._extras=new_tracks+old_tracks
-        unresolved=len(extras)>len(filtered)
-        if unresolved and len(o.faces)>1:
-            self._recover_since=None
-            if self._multiple_since is None:self._multiple_since=now
-            self._multi_confirmed=self._multi_confirmed or now-self._multiple_since>=self.MULTI_CONFIRM_SECONDS
-            state='multiple' if self._multi_confirmed else 'uncertain'
-            reason='confirmed_multiple' if state=='multiple' else 'extra_face_pending'
-            if state=='uncertain':
-                if not aligned and o.phones:reason='phone_unaligned'
-                elif any(t.suspected for t in new_tracks):reason='phone_candidate_pending'
-            return self._finish(o,state,reason,index,filtered)
-        self._multiple_since=None
+            if self._id is None:
+                self._next_id += 1
+                self._id = self._next_id
+            if not recent:
+                self._started = now
+                self._matches = 0
+            self._box = o.faces[index]
+            self._seen = now
+            self._matches += 1
+        min_matches = 2 if body_tracking else 3
+        min_seconds = self.BODY_ACQUIRE_SECONDS if body_tracking else self.ACQUIRE_SECONDS
+        stable = (index is not None and self._matches >= min_matches
+                  and self._started is not None and now - self._started >= min_seconds)
+
+        # Label phone-case faces separately from genuine secondary users. Only
+        # remember new extras when the primary assignment itself is reliable.
+        new_tracks = []
+        filtered = []
+        for i, box in enumerate(o.faces):
+            if i == index or not valid(box):
+                continue
+            ranked = sorted(((match_score(t.box, box), j) for j, t in enumerate(tracks)), reverse=True)
+            if ranked and ranked[0][0] >= 0:
+                track = tracks.pop(ranked[0][1])
+            elif index is not None:
+                track = _Extra(box, now)
+            else:
+                continue
+            track.box = box
+            track.last_seen = now
+            new_tracks.append(track)
+            if index is not None and self._attached(track, box, o, aligned) and stable:
+                filtered.append(i)
+        self._extras = new_tracks + tracks
         if not stable:
-            self._recover_since=None
-            return self._finish(o,'uncertain','primary_missing' if index is None else 'acquiring_primary',index)
-        # An attachment proof already spans >=3 phone captures and >=0.5 s.
-        # Do not require an additional uninterrupted phone-alignment window:
-        # 3-Hz phone results naturally age between fresh captures.
-        if self._multi_confirmed and not filtered:
-            if self._recover_since is None:self._recover_since=now
-            if now-self._recover_since<self.ACQUIRE_SECONDS:
-                return self._finish(o,'uncertain','single_recovery',index,filtered)
-        self._multi_confirmed=False;self._recover_since=None
-        return self._finish(o,'single','phone_attached_filtered' if filtered else 'stable_primary',index,filtered)
+            reason = 'acquiring_primary' if index is not None or self._id is None else 'primary_missing'
+            return self._finish(o, 'uncertain', reason, index)
+        reason = 'phone_attached_filtered' if filtered else 'stable_primary'
+        if not body_tracking and any(i != index and i not in filtered and valid(b)
+                                     for i, b in enumerate(o.faces)):
+            # A face-only source has no way to assign hands to different people.
+            o = replace(o, hands=(), body_points=())
+        return self._finish(o, 'single', reason, index, filtered)

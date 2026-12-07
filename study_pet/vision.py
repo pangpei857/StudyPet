@@ -1,5 +1,6 @@
 """Local CPU vision. Imported in the sensor process, never by the pet painter."""
 import math
+import os
 from pathlib import Path
 from dataclasses import replace
 import threading
@@ -12,7 +13,7 @@ from .perception import Box, FaceFeatures, Observation
 
 MODEL_DIR=Path(__file__).resolve().parents[1]/'assets'/'models'
 PHONE_MIN_SCORE = .38
-PERSON_MIN_SCORE = .45
+PERSON_MIN_SCORE = .40
 LOW_LIGHT_TRIGGER = 58.0
 LOW_LIGHT_FLOOR = 4.0
 _THREAD_LOCAL = threading.local()
@@ -105,7 +106,9 @@ class PhoneDetector:
         if not Path(path).is_file():
             raise FileNotFoundError(f'缺少检测模型 {Path(path).name}。请使用完整的应用文件夹。')
         import onnxruntime as ort
-        options=ort.SessionOptions();options.intra_op_num_threads=2;options.inter_op_num_threads=1
+        options=ort.SessionOptions()
+        options.intra_op_num_threads=min(4,max(2,(os.cpu_count() or 4)//2))
+        options.inter_op_num_threads=1
         self.session=ort.InferenceSession(str(path),sess_options=options,providers=['CPUExecutionProvider'])
         self.slice_phones = slice_phones
         self.slice_budget = slice_budget
@@ -119,18 +122,22 @@ class PhoneDetector:
     def detect(self,bgr):
         return self.detect_objects(bgr)[0]
 
-    def detect_objects(self, bgr, *, original_image=None):
+    def detect_objects(self, bgr, *, original_image=None, select_person=None):
         """Return normalized boxes, optionally slicing the same frame before resizing."""
         started = time.perf_counter()
         phones, persons = self._detect_frame(bgr)
-        if not self.slice_phones or len(persons) != 1:
+        if select_person is None:
+            person = persons[0] if len(persons) == 1 else None
+        else:
+            person = select_person(persons)
+        if not self.slice_phones or person is None:
             return phones, persons
         # The crop uses the same model input size. Leave roughly another
         # full pass of time in the live cycle before starting it.
         if self.slice_budget is not None and time.perf_counter() - started > self.slice_budget / 2:
             return phones, persons
         source = bgr if original_image is None else original_image
-        return self._phones_with_slice(source, persons[0], phones), persons
+        return self._phones_with_slice(source, person, phones), persons
 
     def _detect_frame(self,bgr):
         bgr = enhance_low_light(bgr)
@@ -236,12 +243,12 @@ class VisionEngine:
             if include_phone:self.phone=PhoneDetector(model_dir/detector_file,slice_phones=slice_phones)
             self.face=vision.FaceLandmarker.create_from_options(vision.FaceLandmarkerOptions(
                 base_options=base(model_asset_buffer=(model_dir/'face_landmarker.task').read_bytes()),
-                running_mode=vision.RunningMode.VIDEO,num_faces=2,output_face_blendshapes=True,
+                running_mode=vision.RunningMode.VIDEO,num_faces=4,output_face_blendshapes=True,
                 output_facial_transformation_matrixes=True,
-                min_face_detection_confidence=.55,min_face_presence_confidence=.55,min_tracking_confidence=.5))
+                min_face_detection_confidence=.45,min_face_presence_confidence=.45,min_tracking_confidence=.45))
             self.hand=vision.HandLandmarker.create_from_options(vision.HandLandmarkerOptions(
                 base_options=base(model_asset_buffer=(model_dir/'hand_landmarker.task').read_bytes()),
-                running_mode=vision.RunningMode.VIDEO,num_hands=2,
+                running_mode=vision.RunningMode.VIDEO,num_hands=4,
                 min_hand_detection_confidence=.5,min_hand_presence_confidence=.5,min_tracking_confidence=.5))
         except Exception:
             self.close();raise
@@ -254,6 +261,25 @@ class VisionEngine:
         rgb,observation=self.analyze_features(bgr,now)
         return rgb,replace(observation,phones=phones,persons=persons,person_fresh=self.phone is not None,phone_ms=phone_ms,
             inference_ms=(time.monotonic()-started)*1000)
+
+    def analyze_person_features(self, bgr, timestamp, person):
+        """Give the face/hand models the owner's crop; publish full-frame coordinates."""
+        height, width = bgr.shape[:2]
+        pad_x = .15 * (person.x2 - person.x1)
+        pad_y = .08 * (person.y2 - person.y1)
+        left = max(0, math.floor((person.x1 - pad_x) * width))
+        right = min(width, math.ceil((person.x2 + pad_x) * width))
+        top = max(0, math.floor((person.y1 - pad_y) * height))
+        bottom = min(height, math.ceil((person.y2 + pad_y) * height))
+        _, obs = self.analyze_features(bgr[top:bottom, left:right], timestamp)
+
+        def frame_point(x, y):
+            return (left + x * (right-left)) / width, (top + y * (bottom-top)) / height
+
+        boxes = tuple(Box(*frame_point(b.x1, b.y1), *frame_point(b.x2, b.y2), b.score) for b in obs.faces)
+        hands = tuple(tuple(frame_point(x, y) for x, y in hand) for hand in obs.hands)
+        features = tuple(replace(f, box=b) for f, b in zip(obs.face_features, boxes))
+        return replace(obs, faces=boxes, hands=hands, face_features=features)
 
     def analyze_features(self,bgr,timestamp=None):
         """Face and hand tracking never waits for the phone model."""

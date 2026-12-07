@@ -58,6 +58,8 @@ def smoke_test(companion, preview):
     assert pet.isVisible() and pet.dock_bg.isVisible()
     assert pet.testAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
     canvas = pet.canvas
+    # The startup greeting's timer would otherwise clear this test action.
+    pet._mood_timer.stop()
     canvas.set_action('rest', 0)
     assert canvas._active_clip(time.monotonic())[0] == 'rest_enter'
     QTest.qWait(animations()['rest_enter'].milliseconds + 150)

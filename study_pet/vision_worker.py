@@ -57,7 +57,7 @@ def enumerate_devices(output):
         output.put({'type':'devices','items':[],'error':'设备列表读取失败，可刷新重试。'})
 
 
-def run_analysis(latest,stop,output,message,model_profile=DEFAULT_VISION_PROFILE):
+def run_analysis(latest,stop,output,message,model_profile=DEFAULT_VISION_PROFILE,relock=None):
     engine=None;analysis=None;body=None;head=None
     try:
         from .vision import MODEL_DIR, VisionEngine, PhoneDetector
@@ -83,7 +83,7 @@ def run_analysis(latest,stop,output,message,model_profile=DEFAULT_VISION_PROFILE
                 raise FileNotFoundError(f'缺少身体姿态模型 {filename}。请使用完整的应用文件夹。')
             body = estimator(model_path)
         if stop.is_set():return
-        analysis=ParallelAnalysis(latest,engine,phone,stop,lambda item:offer(output,item),body=body,head=head)
+        analysis=ParallelAnalysis(latest,engine,phone,stop,lambda item:offer(output,item),body=body,head=head,relock=relock)
         analysis.start()
         offer(output,{'type':'ready','text':f'{message} · {profile.label}'})
         stop.wait()
@@ -101,7 +101,7 @@ def run_analysis(latest,stop,output,message,model_profile=DEFAULT_VISION_PROFILE
 
 
 def capture_loop(output,stop,source,backend=700,preview_output=None,*,native_format=False,
-                 model_profile=DEFAULT_VISION_PROFILE):
+                 model_profile=DEFAULT_VISION_PROFILE,relock=None):
     cap=None;analysis_thread=None;latest=None;first_frame=False
     is_video=isinstance(source,str)
     try:
@@ -167,7 +167,7 @@ def capture_loop(output,stop,source,backend=700,preview_output=None,*,native_for
             if not first_frame:
                 first_frame=True
                 message='视频测试中' if is_video else '摄像头已开启 · 本地识别就绪'
-                analysis_thread=Thread(target=run_analysis,args=(latest,stop,output,message,model_profile),daemon=True)
+                analysis_thread=Thread(target=run_analysis,args=(latest,stop,output,message,model_profile,relock),daemon=True)
                 analysis_thread.start()
             if is_video:stop.wait(max(0.,frames/fps-(time.monotonic()-started)))
     except Exception as error:

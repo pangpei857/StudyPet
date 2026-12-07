@@ -13,7 +13,7 @@ from .face_tracking import FaceDiagnostics
 from .vision_profiles import BODY_LINKS, BODY_POINT_MIN_SCORE, DEFAULT_VISION_PROFILE, VISION_PROFILES
 
 FACE_REASONS={
-    'acquiring_primary':'正在确认主用户','primary_missing':'主用户暂时离开',
+    'acquiring_primary':'正在确认主用户','primary_missing':'等待重新看清主用户',
     'extra_face_pending':'额外人脸待确认','phone_unaligned':'手机与人脸时间未对齐',
     'phone_candidate_pending':'疑似手机假脸，正在验证',
     'single_recovery':'正在确认恢复单人','confirmed_multiple':'已确认多人',
@@ -119,8 +119,10 @@ class PreviewCanvas(QWidget):
         for index,face in enumerate(o.faces if o.face_fresh else ()):
             excluded=index in o.filtered_faces
             primary=o.has_primary and (index==o.primary_face or o.face_state is None)
-            p.setPen(QPen(QColor('#89948D' if excluded else '#A3D7B5' if primary else '#E8BC70'),
-                2.5 if primary else 1.5,Qt.PenStyle.DashLine if excluded else Qt.PenStyle.SolidLine))
+            secondary=o.has_primary and not primary and not excluded
+            colour='#89948D' if excluded else '#A3D7B5' if primary else '#B9C3C1' if secondary else '#E8BC70'
+            style=Qt.PenStyle.DashLine if (excluded or secondary) else Qt.PenStyle.SolidLine
+            p.setPen(QPen(QColor(colour),2.5 if primary else 1.5,style))
             p.drawRoundedRect(box_rect(face),5,5)
         for hand in o.hands if o.face_fresh else ():
             p.setPen(Qt.PenStyle.NoPen);p.setBrush(QColor('#7DD7CE'))
@@ -130,9 +132,20 @@ class PreviewCanvas(QWidget):
             label=QRectF(rect.left(),max(target.top(),rect.top()-24),100,23)
             p.fillRect(label,QColor('#FFD36A'));p.setPen(QColor('#3B3016'))
             p.drawText(label,Qt.AlignmentFlag.AlignCenter,f'手机 {phone.score:.0%}')
-        for person in o.persons if o.person_fresh else ():
-            p.setBrush(Qt.BrushStyle.NoBrush);p.setPen(QPen(QColor('#83B7DF'),1,Qt.PenStyle.DashLine))
-            p.drawRect(box_rect(person))
+        for i, person in enumerate(o.persons):
+            primary = o.primary_body is not None and i == o.primary_person
+            if not o.person_fresh and not primary:
+                continue
+            colour = QColor('#A3D7B5' if primary else '#B9C3C1')
+            rect = box_rect(person)
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.setPen(QPen(colour, 2 if primary else 1, Qt.PenStyle.SolidLine if primary else Qt.PenStyle.DashLine))
+            p.drawRect(rect)
+            if o.primary_body is not None or (o.primary_id is not None and o.person_state == 'missing'):
+                label = QRectF(rect.left(), rect.top(), 64, 20)
+                p.fillRect(label, colour)
+                p.setPen(QColor('#21322C'))
+                p.drawText(label, Qt.AlignmentFlag.AlignCenter, '主用户' if primary else '次要用户')
 
 
 class CameraPanel(QWidget):
@@ -159,7 +172,7 @@ class CameraPanel(QWidget):
         self.setObjectName('panel');self.resize(970,680);self.setMinimumSize(860,620)
         outer=QVBoxLayout(self);outer.setContentsMargins(22,20,22,20);outer.setSpacing(13)
         title=QLabel('视觉陪伴');title.setObjectName('title');outer.addWidget(title)
-        subtitle=QLabel('画面只在本机处理，不保存视频。开启后，猫咪会留意手机与眉部变化。')
+        subtitle=QLabel('开启摄像头后会自动锁定正前方的主用户，身后走过或画面中的其他人将被标记为次要用户。要切换主用户，可点击“重新锁定”。画面仅在本机处理。')
         subtitle.setObjectName('muted');subtitle.setWordWrap(True);outer.addWidget(subtitle)
         devices=QHBoxLayout()
         self.devices=QComboBox();self.devices.setMinimumWidth(230)
@@ -167,9 +180,11 @@ class CameraPanel(QWidget):
         self.refresh=QPushButton('刷新设备');self.refresh.clicked.connect(self.scan)
         self.start=QPushButton('开启摄像头');self.start.setObjectName('primary');self.start.clicked.connect(self.toggle_capture)
         self.start.setEnabled(False)
+        self.relock_btn=QPushButton('重新锁定');self.relock_btn.setToolTip('清除当前主用户锁定，重新锁定镜头正前方的主用户。')
+        self.relock_btn.clicked.connect(self.relock_primary_user);self.relock_btn.setEnabled(False)
         self.video=QPushButton('视频测试');self.video.setToolTip('使用本地视频验证识别；测试视频不会自动触发桌宠提醒。')
         self.video.clicked.connect(self.open_video)
-        devices.addWidget(self.devices,1);devices.addWidget(self.refresh);devices.addWidget(self.start);devices.addWidget(self.video)
+        devices.addWidget(self.devices,1);devices.addWidget(self.refresh);devices.addWidget(self.start);devices.addWidget(self.relock_btn);devices.addWidget(self.video)
         outer.addLayout(devices)
         models = QHBoxLayout()
         models.addWidget(QLabel('识别方案'))
@@ -255,7 +270,7 @@ class CameraPanel(QWidget):
         self.pause_status=QLabel('');self.pause_status.setWordWrap(True);self.pause_status.setObjectName('muted');side.addWidget(self.pause_status)
         self._control_timer=QTimer(self);self._control_timer.timeout.connect(self.update_reminder_controls)
         self._control_timer.setInterval(1000)
-        hint=QLabel('侧置摄像头：按平常学习姿势做①，再做②；移动镜头后请重新校准。接近完全侧脸或眉眼被挡时显示无法判断。\n\n低头不等于分心。纸质 / 混合模式延后姿势关怀；手机关联也不能判断用途。\n\n暂停提醒仍可记录行为摘要；取消记录可停止保存。额外人脸未确认时不作个人行为判断。')
+        hint=QLabel('侧置摄像头：按平常学习姿势做①，再做②；移动镜头后请重新校准。接近完全侧脸或眉眼被挡时显示无法判断。\n\n低头不等于分心。纸质 / 混合模式延后姿势关怀；手机关联也不能判断用途。\n\n暂停提醒仍可记录行为摘要；取消记录可停止保存。主用户被遮挡时，会等待重新确认。')
         hint.setWordWrap(True);hint.setObjectName('muted');side.addWidget(hint);side.addStretch()
         columns.addWidget(self.settings_scroll);outer.addLayout(columns,1)
         self.notice=QLabel('等待开启。你可以随时关闭摄像头或暂停提醒。');self.notice.setWordWrap(True)
@@ -300,6 +315,13 @@ class CameraPanel(QWidget):
     def model_options(self):
         return {'model_profile': self.settings.model_profile}
 
+    def relock_primary_user(self):
+        if self.controller.state!='running':return
+        if hasattr(self.controller,'relock'):
+            self.controller.relock()
+        self.policy.reset_evidence();self.brow_signal.reset();self.calibration=None
+        self.notice.setText('正在重新锁定正前方的主用户…')
+
     def open_video(self):
         if self.controller.active:return
         path,_=QFileDialog.getOpenFileName(self,'选择本地视频进行识别测试','','视频文件 (*.mp4 *.avi *.mov *.mkv *.webm)')
@@ -315,6 +337,7 @@ class CameraPanel(QWidget):
         self.model_profile.setEnabled(not active)
         self.calibrate.setEnabled(state=='running' and not self._video_mode)
         self.calibrate_frown.setEnabled(state=='running' and not self._video_mode and self.settings.baseline is not None)
+        self.relock_btn.setEnabled(state=='running')
         if state not in {'previewing','running'}:
             self.flush_behaviors();self.reset_behaviors()
             self.presence_changed.emit({'state':'unknown','timestamp':time.monotonic(),
@@ -513,8 +536,9 @@ class CameraPanel(QWidget):
             elif paused:message='提醒已暂停，预览继续。'
             elif not visible:message='桌宠已隐藏，自动提醒暂停。'
             elif self.settings.focus_only and not focus_active:message='预览中。开始专注计时后，才会触发自动提醒。'
+            elif o.person_fresh and o.primary_id is None and len(o.persons)>1:message='画面中多人距离相近，请让主用户靠近镜头或单独入镜。'
             elif o.user_state=='multiple':message='已确认多人入镜，自动提醒暂停。'
-            elif not o.faces:message='等待面部进入画面。'
+            elif not o.faces:message='已锁定主用户，等待面部可见。' if o.primary_body is not None else '等待主用户入镜。'
             elif not o.face_fresh:message='面部结果已过期，等待新的识别结果。'
             elif not o.has_primary:message='人脸暂不确定，暂停累计：'+FACE_REASONS.get(o.face_reason,'等待稳定主用户')
             elif self.gate.phone_paused:message='手机提醒暂时暂停，眉部关怀仍按设置工作。'
@@ -546,7 +570,7 @@ class CameraPanel(QWidget):
                 self.details.setText(self.details.text()+f'\n当前左右 {feature.yaw:.0f}° · {delta}')
         if o.head_model_enabled:
             if o.head_pitch is None:
-                head_text='等待单人头部姿态'
+                head_text='等待主用户头部姿态'
             elif self.settings.neutral_head_pitch is None:
                 head_text=f'俯仰 {o.head_pitch:+.0f}° · 请先校准学习姿态'
             else:
@@ -555,12 +579,10 @@ class CameraPanel(QWidget):
             self.details.setText(self.details.text()+f'\nSemiUHPE 头部：{head_text}')
         if VISION_PROFILES[self.settings.model_profile].body_model is not None:
             visible=sum(score >= BODY_POINT_MIN_SCORE for _,_,score in o.body_points)
-            if o.user_state=='multiple' or (o.person_fresh and len(o.persons)>1):
-                body='多人入镜，等待单人'
-            elif visible:
+            if visible:
                 body=f'{visible} / 17 个关键点'
             else:
-                body='等待可识别的单人姿态'
+                body='等待主用户身体姿态'
             self.details.setText(self.details.text()+f'\n身体姿态：{body}')
         age=max(0.,(now-o.timestamp)*1000) if o.asynchronous else o.inference_ms
         body_speed=f' / 身体 {o.body_ms:.0f} ms' if o.body_ms>0 else ''

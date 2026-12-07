@@ -61,36 +61,35 @@ class FaceTrackingTests(unittest.TestCase):
             if event:events.append(event.kind)
         self.assertEqual(events,['phone'])
 
-    def test_two_real_users_confirm_multiple_and_reset_evidence(self):
-        p=ReminderPolicy(VisionSettings(phone_seconds=3));self.warm(p)
-        before=p.phone_duration;self.assertGreater(before,0.)
+    def test_two_real_users_keep_only_primary_brow_evidence(self):
+        p=ReminderPolicy(VisionSettings(care_seconds=2));self.warm(p, brow=.8)
+        before=p.care_duration;self.assertGreater(before,0.)
         for i in range(8,23):
-            o=self.tracker.update(scene(round(i*.1,2),extra=True,real=True))
+            o=self.tracker.update(scene(round(i*.1,2),extra=True,real=True,brow=.8))
             self.assertIsNone(p.update(o,focus_active=True))
-        self.assertEqual(o.user_state,'multiple');self.assertEqual(o.filtered_faces,())
-        self.assertEqual(p.phone_duration,0.);self.assertFalse(o.brow_reliable)
+        self.assertTrue(o.has_primary);self.assertEqual(o.filtered_faces,())
+        self.assertGreater(p.care_duration,before);self.assertEqual(o.brow_score,.8)
+        self.assertFalse(o.phone_near_hand)
 
     def test_transient_extra_face_preserves_tracker_policy_evidence(self):
         p=ReminderPolicy(VisionSettings(phone_seconds=3));self.warm(p)
         for i in range(7,23):p.update(self.tracker.update(scene(round(i*.1,2))),focus_active=True)
-        before=p.phone_duration
         for i in range(23,28):
             o=self.tracker.update(scene(round(i*.1,2),extra=True))
-            self.assertEqual(o.user_state,'uncertain')
-            self.assertIsNone(p.update(o,focus_active=True));self.assertEqual(p.phone_duration,before)
+            self.assertTrue(o.has_primary);self.assertFalse(o.phone_near_hand)
+            self.assertIsNone(p.update(o,focus_active=True))
         self.assertIsNone(p.update(self.tracker.update(scene(2.8)),focus_active=True))
-        self.assertEqual(p.phone_duration,before)
 
     def test_static_phone_overlap_alone_is_not_sufficient_to_filter_a_face(self):
         self.warm()
         for i in range(8,25):o=self.tracker.update(scene(round(i*.1,2),extra=True))
-        self.assertEqual(o.filtered_faces,());self.assertEqual(o.user_state,'multiple')
+        self.assertEqual(o.filtered_faces,());self.assertTrue(o.has_primary)
 
     def test_missing_phone_box_does_not_keep_filtering_a_face(self):
         self.assertEqual(self.attach().filtered_faces,(1,))
         o=self.tracker.update(scene(1.5,extra=True,phone=False,shift=.05))
-        self.assertEqual(o.filtered_faces,());self.assertFalse(o.has_primary)
-        self.assertEqual(o.brow_score,0.);self.assertFalse(o.brow_valid)
+        self.assertEqual(o.filtered_faces,());self.assertTrue(o.has_primary)
+        self.assertEqual(o.brow_score,.05);self.assertTrue(o.brow_valid)
         o=self.tracker.update(scene(1.6,extra=True,shift=.05))
         self.assertEqual(o.filtered_faces,())  # Need new attachment evidence.
 
@@ -99,14 +98,14 @@ class FaceTrackingTests(unittest.TestCase):
         for i in range(8,24):
             o=self.tracker.update(scene(round(i*.1,2),extra=True,real=True,phone=False))
             self.assertEqual(o.filtered_faces,())
-        self.assertEqual(o.user_state,'multiple');self.assertFalse(o.brow_reliable)
+        self.assertTrue(o.has_primary);self.assertTrue(o.brow_reliable)
 
     def test_old_future_out_of_order_and_nonfinite_phone_results_do_not_filter(self):
         for stamp in (.5,1.6,1.,float('nan')):
             with self.subTest(stamp=stamp):
                 self.tracker=PrimaryFaceTracker();self.attach()
                 o=self.tracker.update(scene(1.5,extra=True,shift=.05,phone_timestamp=stamp))
-                self.assertEqual(o.filtered_faces,());self.assertFalse(o.has_primary)
+                self.assertEqual(o.filtered_faces,());self.assertTrue(o.has_primary)
         self.tracker=PrimaryFaceTracker();self.attach()
         o=self.tracker.update(replace(scene(1.5,extra=True,shift=.05),phone_fresh=False))
         self.assertEqual(o.filtered_faces,())
@@ -139,15 +138,15 @@ class FaceTrackingTests(unittest.TestCase):
         for t in (.7,.8,.9):
             o=scene(t,extra=True);bad=Box(.4,.4,.4,.4)
             result=self.tracker.update(replace(o,faces=(USER,bad)))
-            self.assertEqual(result.filtered_faces,());self.assertFalse(result.has_primary)
+            self.assertEqual(result.filtered_faces,());self.assertTrue(result.has_primary)
 
-    def test_confirmed_multiple_requires_stable_single_recovery(self):
+    def test_passerby_departure_needs_no_primary_reacquisition(self):
         self.warm()
         for i in range(8,23):self.tracker.update(scene(round(i*.1,2),extra=True,real=True))
-        self.assertFalse(self.tracker.update(scene(2.3)).has_primary)
+        self.assertTrue(self.tracker.update(scene(2.3)).has_primary)
         self.assertTrue(self.tracker.update(scene(2.7)).has_primary)
 
-    def test_late_phone_detection_can_recover_from_multiple_with_three_hz_skew(self):
+    def test_late_phone_detection_labels_phone_case_while_primary_stays_visible(self):
         self.warm();results=[]
         def shift(t):return min(.1,max(0.,t-2.)*.05)
         for i in range(8,55):
@@ -156,7 +155,7 @@ class FaceTrackingTests(unittest.TestCase):
             if t>=2.:
                 o=replace(o,phones=(Box(.45+shift(stamp),.45,.70+shift(stamp),.9,.9),))
             results.append(self.tracker.update(o))
-        self.assertTrue(any(o.user_state=='multiple' for o in results))
+        self.assertTrue(all(o.has_primary for o in results))
         self.assertTrue(any(o.has_primary and o.filtered_faces for o in results if o.timestamp>3.))
 
     def test_weak_phone_confidence_does_not_authorize_face_filtering(self):
