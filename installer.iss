@@ -1,7 +1,7 @@
 ﻿[Setup]
 AppId=MomoStudyPet
 AppName=猫咪学习搭子
-AppVersion=1.0.0
+AppVersion=1.1.0
 DefaultDirName={autopf}\MomoStudyPet
 DefaultGroupName=猫咪学习搭子
 DisableDirPage=no

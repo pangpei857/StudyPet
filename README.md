@@ -8,10 +8,10 @@ Momo 是一只住在 Windows 桌面上的学习搭子。点小猫脚下的「开
 
 Windows 64 位用户任选一种方式即可。两种版本都已包含 Python、桌面界面和本地视觉、叹气检测模型。
 
-| 下载 v1.0.0 | 启动方式 |
+| 下载 v1.1.0 | 启动方式 |
 | --- | --- |
-| [Windows 安装包 · 364 MiB](https://github.com/pangpei857/StudyPet/releases/download/v1.0.0/MomoStudyPet-Setup.exe) | 双击运行中文安装向导，可选择安装位置、桌面快捷方式和开机自启。 |
-| [绿色便携版 · 392 MiB](https://github.com/pangpei857/StudyPet/releases/download/v1.0.0/MomoStudyPet-Portable-win64.zip) | 完整解压 ZIP，打开 `Momo` 文件夹，双击 `Momo.exe`。移动时请一起移动同目录的 `_internal`。 |
+| [Windows 安装包](https://github.com/pangpei857/StudyPet/releases/download/v1.1.0/MomoStudyPet-Setup.exe) | 双击运行中文安装向导，可选择安装位置、桌面快捷方式和开机自启。 |
+| [绿色便携版](https://github.com/pangpei857/StudyPet/releases/download/v1.1.0/MomoStudyPet-Portable-win64.zip) | 完整解压 ZIP，打开 `Momo` 文件夹，双击 `Momo.exe`。移动时请一起移动同目录的 `_internal`。 |
 
 找不到小猫时，单击 Windows 系统托盘中的猫咪图标即可找回。要彻底退出，请使用托盘菜单。[所有发布版本](https://github.com/pangpei857/StudyPet/releases)
 
@@ -39,7 +39,7 @@ Windows 64 位用户任选一种方式即可。两种版本都已包含 Python�
 
 ### 多人入镜时如何切换主用户
 
-当前 `main` 分支支持主用户跟踪，可按下方「从源码运行」体验。开启摄像头时，先让学习者单独入镜，或坐在镜头前景。预览会标出主用户和次要用户，Momo 根据主用户的手机使用、表情和姿态给出提醒。有人从镜头前经过、遮挡主用户时，Momo 会暂缓使用归属不清的信号。换人学习时，让新用户坐到镜头前，再点「重新锁定」。
+从 v1.1.0 起，安装版和便携版均支持主用户跟踪。开启摄像头时，先让学习者单独入镜，或坐在镜头前景。预览会标出主用户和次要用户，Momo 根据主用户的手机使用、表情和姿态给出提醒。有人从镜头前经过、遮挡主用户时，Momo 会暂缓使用归属不清的信号。换人学习时，让新用户坐到镜头前，再点「重新锁定」。
 
 ## 本地数据
 
