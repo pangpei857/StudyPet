@@ -75,6 +75,7 @@ class ActivitySample:
     category: str = 'unknown'  # 'study' | 'entertainment' | 'companion' | 'neutral' | 'unknown'
     window_token: str = ''
     idle_seconds: float = 0.0
+    in_meeting: bool = False
 
 
 @dataclass(frozen=True)
@@ -88,6 +89,82 @@ class ActivitySummary:
     ping_pong_count_60s: int = 0
     actively_typing: bool = False
     input_paused: bool = True
+    in_meeting: bool = False
+    deep_thinking: bool = False
+    natural_breakpoint: bool = False
+    breakpoint_kind: str = ''
+    typing_burst_seconds: float = 0.0
+    pause_survival: float = 1.
+
+
+class PauseRhythm:
+    """Recent uninterrupted pauses following a burst, held for one round.
+
+    Estimate whether a gap that already lasted t seconds will last another
+    three. A gap is only added on renewed input. Four prior examples preserve
+    the initial policy given little data. A long pause is not evidence of need.
+    """
+    def __init__(self):
+        self._durations = deque(maxlen=24)
+        self._gap = 0
+        self._censored = False
+
+    def censor(self):
+        # A response to an assistant prompt is not a natural end of a pause.
+        self._censored = True
+
+    def observe(self, idle, *, burst, eligible, resumed):
+        if not eligible:
+            self.censor()
+            return 1.
+        if resumed:
+            if self._gap and not self._censored:
+                self._durations.append(self._gap)
+            self._gap = 0
+            self._censored = False
+            return 1.
+        if burst < 12 or self._censored or not 3 <= idle <= 15:
+            if idle > 15 and self._gap:
+                self._gap = 18  # ceiling for the 15 s + 3 s observation window
+            return 1.
+        self._gap = int(idle)
+        at_risk = [d for d in self._durations if d >= self._gap]
+        return (4 + sum(d >= self._gap + 3 for d in at_risk)) / (4 + len(at_risk))
+
+
+def meeting_window(process_name, title=''):
+    name = Path(process_name).stem.casefold()
+    if name in {'wemeetapp', 'zoom', 'teams', 'ms-teams'}:
+        return True
+    return name in {'feishu', 'lark', 'dingtalk', 'wechat', 'weixin', 'qq', 'tim'} and any(
+        token in title.casefold() for token in ('会议', '通话', '语音聊天', '视频聊天', 'meeting',
+                                                'voice call', 'video call', 'in a call'))
+
+
+def microphone_in_use(probe=None):
+    """Read Windows privacy indicators only. Never open a capture device."""
+    try:
+        if probe is not None:
+            return bool(probe())
+        import winreg
+        root = r'Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone'
+        own = str(Path(sys.executable).resolve()).replace('\\', '#').casefold()
+        for suffix in ('', r'\NonPackaged'):
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, root + suffix) as parent:
+                for i in range(winreg.QueryInfoKey(parent)[0]):
+                    name = winreg.EnumKey(parent, i)
+                    if name.casefold() == own or name == 'NonPackaged':
+                        continue
+                    try:
+                        with winreg.OpenKey(parent, name) as app:
+                            if (winreg.QueryValueEx(app, 'LastUsedTimeStart')[0] > 0
+                                    and winreg.QueryValueEx(app, 'LastUsedTimeStop')[0] == 0):
+                                return True
+                    except OSError:
+                        continue
+    except Exception:
+        pass
+    return False
 
 
 def _salted_token(process_name: str, title: str, hwnd: int = 0) -> str:
@@ -205,11 +282,12 @@ def _get_win32_apis():
 
 def probe_desktop_activity(now: float | None = None, *, own_pid: int | None = None,
                            goal: str = '', allow_rules: tuple[str, ...] = (),
-                           distraction_rules: tuple[str, ...] = ()) -> ActivitySample:
+                           distraction_rules: tuple[str, ...] = (), microphone_probe=None) -> ActivitySample:
     """Sample Windows foreground window category and user input idle seconds."""
     stamp = time.monotonic() if now is None else float(now)
+    busy = microphone_in_use(microphone_probe)
     if sys.platform != 'win32':
-        return ActivitySample(stamp, 'unknown', '', 0.0)
+        return ActivitySample(stamp, 'unknown', '', 0.0, busy)
     try:
         ctypes, wintypes, LASTINPUTINFO, user32, kernel32 = _get_win32_apis()
 
@@ -223,13 +301,13 @@ def probe_desktop_activity(now: float | None = None, *, own_pid: int | None = No
 
         hwnd = user32.GetForegroundWindow()
         if not hwnd:
-            return ActivitySample(stamp, 'unknown', '', idle_seconds)
+            return ActivitySample(stamp, 'unknown', '', idle_seconds, busy)
 
         pid = wintypes.DWORD(0)
         user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
         current_pid = os.getpid() if own_pid is None else own_pid
         if pid.value and pid.value == current_pid:
-            return ActivitySample(stamp, 'companion', 'self', idle_seconds)
+            return ActivitySample(stamp, 'companion', 'self', idle_seconds, busy)
 
         proc_name = ''
         if pid.value:
@@ -256,9 +334,9 @@ def probe_desktop_activity(now: float | None = None, *, own_pid: int | None = No
                                    allow_rules=allow_rules,
                                    distraction_rules=distraction_rules)
         token = _salted_token(proc_name, title, int(hwnd))
-        return ActivitySample(stamp, category, token, idle_seconds)
+        return ActivitySample(stamp, category, token, idle_seconds, busy or meeting_window(proc_name, title))
     except Exception:
-        return ActivitySample(stamp, 'unknown', '', 0.0)
+        return ActivitySample(stamp, 'unknown', '', 0.0, busy)
 
 
 class DesktopActivityTracker:
@@ -271,6 +349,10 @@ class DesktopActivityTracker:
         self.reset()
 
     def reset(self):
+        self.rhythm = PauseRhythm()
+        self._burst_start = None
+        self._burst_seconds = 0.
+        self._last_entertainment = -math.inf
         self._last_time: float | None = None
         self._entertainment_seconds = 0.0
         self._non_ent_grace = 0.0
@@ -300,6 +382,7 @@ class DesktopActivityTracker:
         idle = max(0.0, float(sample.idle_seconds)) if math.isfinite(sample.idle_seconds) else 0.0
 
         # Track foreground window transitions excluding the companion itself.
+        switched = bool(self._last_external_token and sample.window_token != self._last_external_token)
         if cat not in {'companion', 'unknown'} and sample.window_token:
             if not self._last_external_token:
                 self._visited.append((now, sample.window_token, cat))
@@ -350,7 +433,27 @@ class DesktopActivityTracker:
             and idle < 2.5
             and switch_count < 6
         )
+        if cat == 'entertainment':
+            self._last_entertainment = now
+        if actively_typing:
+            if self._burst_start is None:
+                self._burst_start = now
+            self._burst_seconds = max(0., now - idle - self._burst_start)
+        else:
+            self._burst_start = None
+            if idle > 15 or cat not in {'study', 'neutral'}:
+                self._burst_seconds = 0.
+        breakpoint = ''
+        if self._burst_seconds >= 12 and 4 <= idle <= 15:
+            breakpoint = 'typing_pause'
+        elif (not actively_typing and 0 < switch_count < 5 and ping_pong < 3
+              and 2 <= now - self._transitions[-1][0] <= 10 and cat not in {'unknown', 'companion'}):
+            breakpoint = 'window_switch'
         input_paused = idle >= 3.0 or cat == 'companion'
+        survival = self.rhythm.observe(idle, burst=self._burst_seconds,
+            eligible=cat in {'study', 'neutral'} and not sample.in_meeting and
+                     not switched and ping_pong < 3 and dt <= 2.,
+            resumed=idle < 2.5)
 
         self.latest = ActivitySummary(
             timestamp=now,
@@ -362,6 +465,13 @@ class DesktopActivityTracker:
             ping_pong_count_60s=ping_pong,
             actively_typing=actively_typing,
             input_paused=input_paused,
+            in_meeting=sample.in_meeting,
+            deep_thinking=(cat == 'study' and idle >= 8 and switch_count <= 1
+                           and not ping_pong and now - self._last_entertainment > 60),
+            natural_breakpoint=bool(breakpoint),
+            breakpoint_kind=breakpoint,
+            typing_burst_seconds=round(self._burst_seconds, 2),
+            pause_survival=survival,
         )
         return self.latest
 

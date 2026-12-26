@@ -241,9 +241,10 @@ def scope_interaction(observation):
     o = observation
     owner = o.primary_body
     if not o.person_fresh:
-        return replace(o, hands=(), phones=(), body_points=(), torso_verified=o.torso_verified and o.has_primary)
+        return replace(o, hands=(), phones=(), projected_phones=(), body_points=(),
+                       torso_verified=o.torso_verified and o.has_primary)
     if owner is None or not o.frame_ok or not o.face_fresh:
-        return replace(o, hands=(), phones=(), body_points=())
+        return replace(o, hands=(), phones=(), projected_phones=(), body_points=())
     peers = [p for i, p in enumerate(o.persons) if i != o.primary_person]
     foreground_peers = [p for p in peers if not is_background_peer(owner, p)]
     overlapping_peers = [p for p in peers if overlap(owner, p) > 0]
@@ -257,7 +258,7 @@ def scope_interaction(observation):
     if not o.has_primary:
         # A visible face competing for the owner's crop can also contaminate pose.
         points = () if any(owner.contains(*center(f)) for f in o.faces) else o.body_points
-        return replace(o, hands=(), phones=(), body_points=points)
+        return replace(o, hands=(), phones=(), projected_phones=(), body_points=points)
     # Only guard against an unexplained extra face when it actually falls inside
     # the primary user's box; a distant colleague peeking over a cubicle wall
     # outside the owner's box should not wipe the owner's hands or phone.
@@ -265,13 +266,36 @@ def scope_interaction(observation):
         if i != o.primary_face and i not in o.filtered_faces and valid(face):
             fx, fy = center(face)
             if owner.contains(fx, fy, .04) and not any(p.contains(fx, fy) for p in peers):
-                return replace(o, hands=(), phones=(), body_points=())
+                return replace(o, hands=(), phones=(), projected_phones=(), body_points=())
 
     hands = tuple(hand for hand in o.hands if hand and all(belongs(x, y) for x, y in hand))
+    wrists = []
     if overlapping_peers and o.body_points:
         wrists = [(x, y) for x, y, score in o.body_points[9:11] if score >= .40]
         if wrists:
             tolerance = min(.14, .22 * math.dist((owner.x1, owner.y1), (owner.x2, owner.y2)))
             hands = tuple(hand for hand in hands if any(math.dist(hand[0], wrist) <= tolerance for wrist in wrists))
-    phones = tuple(phone for phone in o.phones if belongs(*center(phone)))
-    return replace(o, hands=hands, phones=phones)
+    # A phone on a stand or lying on the desk can be just outside the body.
+    # Never expand ownership towards a second person, even a background peer.
+    def near_desk(x, y):
+        return (not peers and len(o.faces) == 1
+                and owner.x1 - .12 <= x <= owner.x2 + .12
+                and owner.y1 + .5 * (owner.y2 - owner.y1) <= y <= owner.y2 + .24)
+
+    def owned(phone):
+        if not valid(phone):
+            return False
+        x, y = center(phone)
+        if near_desk(x, y):
+            return True
+        if not belongs(x, y):
+            return False
+        # A small background passer-by may be directly behind the phone.
+        # Require contact with a hand matched to the primary user's wrist.
+        if any(overlap(phone, p) >= .85 * area(phone) for p in peers):
+            return bool(wrists) and any(phone.touches_hand(hand) for hand in hands)
+        return True
+
+    phones = tuple(filter(owned, o.phones))
+    return replace(o, hands=hands, phones=phones, unassigned_phone=bool(o.phones and not phones),
+                   projected_phones=tuple(filter(owned, o.projected_phones)))

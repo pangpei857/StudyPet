@@ -1,7 +1,7 @@
 ﻿[Setup]
 AppId=MomoStudyPet
 AppName=猫咪学习搭子
-AppVersion=1.1.0
+AppVersion=2.0.0
 DefaultDirName={autopf}\MomoStudyPet
 DefaultGroupName=猫咪学习搭子
 DisableDirPage=no
@@ -27,6 +27,14 @@ Name: "autorun"; Description: "登录 Windows 时自动启动"; Flags: unchecked
 
 [Files]
 Source: "dist-current\Momo\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+
+[InstallDelete]
+; Only retire the old bundled camera assets when upgrading in place.
+Type: files; Name: "{app}\_internal\assets\models\phone_yolov8s.onnx"
+Type: files; Name: "{app}\_internal\assets\models\phone_yolo11s.onnx"
+Type: files; Name: "{app}\_internal\assets\models\pose_landmarker_lite.task"
+Type: files; Name: "{app}\_internal\assets\models\semiuhpe_resnet50.onnx"
+Type: files; Name: "{app}\_internal\assets\models\SEMIUHPE-LICENSE.txt"
 
 [Icons]
 Name: "{group}\猫咪学习搭子"; Filename: "{app}\Momo.exe"; WorkingDir: "{app}"

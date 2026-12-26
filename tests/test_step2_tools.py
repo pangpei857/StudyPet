@@ -5,7 +5,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from PySide6.QtCore import QEvent, Qt
+from PySide6.QtCore import QEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 

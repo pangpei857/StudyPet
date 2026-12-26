@@ -1,13 +1,15 @@
 import unittest
 from dataclasses import replace
-from study_pet.perception import Box, Observation, VisionSettings, ReminderPolicy, BrowCalibration
+from study_pet.perception import Box, FaceFeatures, Observation, PhoneAttention, VisionSettings, ReminderPolicy, BrowCalibration
 
 PHONE=Box(.4,.4,.6,.8,.9)
 FACE=Box(.3,.05,.7,.35)
 HAND=tuple((.43+i*.01,.6) for i in range(8))
 
-def observation(t,phone=True,hand=True,faces=1,brow=0.):
-    return Observation(t,(PHONE,) if phone else (),(HAND,) if hand else (),tuple(FACE for _ in range(faces)),brow)
+def observation(t,phone=True,hand=True,faces=1,brow=0.,looking=True):
+    attention=PhoneAttention(t,None,looking,'looking' if looking else 'away',PHONE) if phone else None
+    return Observation(t,(PHONE,) if phone else (),(HAND,) if hand else (),tuple(FACE for _ in range(faces)),brow,
+                       face_features=(FaceFeatures(FACE),)*faces, phone_attention=attention)
 
 
 class ReminderTests(unittest.TestCase):
@@ -21,11 +23,11 @@ class ReminderTests(unittest.TestCase):
         return result
 
     def test_phone_on_desk_and_face_absence_do_not_trigger(self):
-        self.assertEqual(self.feed(0,6,hand=False),[])
+        self.assertEqual(self.feed(0,6,hand=False,looking=False),[])
         self.assertEqual(self.feed(7,14,faces=0),[])
         self.assertEqual(self.feed(15,20,phone=False),[])
 
-    def test_phone_needs_sustained_hand_relation_then_cooldown(self):
+    def test_phone_needs_sustained_gaze_then_cooldown(self):
         self.assertEqual(self.feed(0,2),[])
         events=self.feed(2.25,12)
         self.assertEqual([e.kind for e in events],['phone'])
@@ -34,7 +36,7 @@ class ReminderTests(unittest.TestCase):
 
     def test_brief_dropout_is_not_added_to_evidence(self):
         self.feed(0,2)
-        self.p.update(observation(2.25,hand=False),focus_active=True)
+        self.p.update(observation(2.25,hand=False,looking=False),focus_active=True)
         self.assertIsNone(self.p.update(observation(2.5),focus_active=True))
         self.assertAlmostEqual(self.p.phone_duration,2.)
         self.assertEqual([e.kind for e in self.feed(2.75,3.5)],['phone'])
@@ -44,7 +46,7 @@ class ReminderTests(unittest.TestCase):
         self.assertIsNone(self.p.update(observation(20),focus_active=True))
         self.assertEqual(self.p.phone_duration,0.)
         self.feed(20.25,22)
-        self.feed(22.25,24,hand=False)
+        self.feed(22.25,24,hand=False,looking=False)
         self.assertIsNone(self.p.update(observation(24.25),focus_active=True))
         self.assertEqual(self.p.phone_duration,0.)
 
@@ -60,6 +62,14 @@ class ReminderTests(unittest.TestCase):
         self.assertIsNone(self.p.update(observation(3,faces=2),focus_active=True))
         self.assertEqual(self.p.phone_duration,0.)
         self.assertEqual(self.feed(3.25,5.75),[])
+
+    def test_untracked_hand_proximity_with_no_gaze_cannot_trigger(self):
+        for i in range(24):
+            o=replace(observation(i*.25),phone_attention=None)
+            self.assertTrue(o.phone_near_hand)
+            self.assertIsNone(o.phone_in_use)
+            self.assertIsNone(self.p.update(o,focus_active=True))
+        self.assertEqual(self.p.phone_duration,0.)
 
     def test_brow_uses_manual_threshold_despite_baseline_and_shares_cooldown(self):
         self.p.settings.baseline=.5
@@ -109,6 +119,11 @@ class ReminderTests(unittest.TestCase):
             'brow_threshold':float('nan'),'baseline':float('inf'),'phone_enabled':'yes'})
         self.assertEqual((s.phone_seconds,s.cooldown_seconds,s.care_seconds),(3,600,5))
         self.assertEqual(s.brow_threshold,.45);self.assertIsNone(s.baseline);self.assertTrue(s.phone_enabled)
+
+    def test_malformed_profile_fields_keep_safe_defaults(self):
+        settings=VisionSettings.from_dict({'learning_mode':[], 'phone_seconds':True,
+                                           'neutral_pitch':False, 'model_profile':{}})
+        self.assertEqual(settings, VisionSettings())
 
 
 if __name__=='__main__':unittest.main()

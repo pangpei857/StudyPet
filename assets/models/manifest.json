@@ -7,11 +7,25 @@
     "purpose": "MediaPipe CPU landmarks"
   },
   {
+    "file": "gazelle_pico_inout.onnx",
+    "bytes": 15758498,
+    "sha256": "05cead01802cc6538f4b36477494da4820cab8dc1394318498c6778dc1c02ec0",
+    "source": "https://github.com/PINTO0309/PUC/releases/download/onnx/gazelle_hgnetv2_pico_inout_distill_1x3x640x640_1xNx4.onnx",
+    "purpose": "Distilled Gaze-LLE HGNetV2 Pico, 640 BGR, gaze heatmap and in-frame score"
+  },
+  {
     "file": "hand_landmarker.task",
     "bytes": 7819105,
     "sha256": "fbc2a30080c3c557093b5ddfc334698132eb341044ccee322ccf8bcf3607cde1",
     "source": "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task",
     "purpose": "MediaPipe CPU landmarks"
+  },
+  {
+    "file": "phone_fusion.onnx",
+    "bytes": 18663,
+    "sha256": "d865cfe197a78893c5576c2cfa8c1d35a16e6904f59453e9a75be340a4f8ba57",
+    "source": "tools/train_phone_fusion.py",
+    "purpose": "LightGBM phone attention classifier on 13 features, exported to ONNX"
   },
   {
     "file": "phone_yolo26s.onnx",
@@ -21,18 +35,11 @@
     "purpose": "COCO person class 0 and cell phone class 67, one-to-many FP32 ONNX 640"
   },
   {
-    "file": "phone_yolov8s.onnx",
-    "bytes": 44842404,
-    "sha256": "585ed38eed6e072973bd399b8330144816d354285f134b62d044c79f321f4c0d",
-    "source": "https://huggingface.co/Ultralytics/YOLOv8/resolve/main/yolov8s.pt",
-    "purpose": "COCO person class 0 and cell phone class 67, FP32 ONNX 640"
-  },
-  {
-    "file": "pose_landmarker_lite.task",
-    "bytes": 5777746,
-    "sha256": "59929e1d1ee95287735ddd833b19cf4ac46d29bc7afddbbf6753c459690d574a",
-    "source": "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task",
-    "purpose": "MediaPipe Pose Landmarker Lite, body keypoints"
+    "file": "puc_l_48x48.onnx",
+    "bytes": 6374061,
+    "sha256": "1b110c060140b1ef7a5fba58a0b2329b27e9a45ce9fb034954ca234be2d49b6e",
+    "source": "https://github.com/PINTO0309/PUC/releases/download/onnx/puc_l_48x48.onnx",
+    "purpose": "PUC-L hand crop classifier, 48 RGB, auxiliary phone holding evidence"
   },
   {
     "file": "rtmpose_s_body7.onnx",
@@ -40,13 +47,6 @@
     "sha256": "9aeb635b83f86aea45cf45d85798f7eba1a162de8e0d721c44e54fe5eebaf47d",
     "source": "https://download.openmmlab.com/mmpose/v1/projects/rtmposev1/onnx_sdk/rtmpose-s_simcc-body7_pt-body7_420e-256x192-acd4a1ef_20230504.zip",
     "purpose": "OpenMMLab RTMPose-s Body7, COCO-17 SimCC keypoints, FP32 ONNX 192x256"
-  },
-  {
-    "file": "semiuhpe_resnet50.onnx",
-    "bytes": 98425963,
-    "sha256": "8daaf0fba000d66e93593648a701b97513b708465fb14936f93f30e90bb40623",
-    "source": "https://huggingface.co/HoyerChou/SemiUHPE/resolve/main/DAD-COCOHead-ResNet50-best.pth",
-    "purpose": "SemiUHPE DAD-3DHeads/COCOHead ResNet50 head rotation regression, exported to FP32 ONNX 224x224"
   },
   {
     "file": "surround-sigh.onnx",

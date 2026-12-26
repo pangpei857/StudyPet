@@ -10,6 +10,7 @@ import cv2
 import numpy as np
 
 from .perception import Box, FaceFeatures, Observation
+from .vision_config import DETECTOR_FILE
 
 MODEL_DIR=Path(__file__).resolve().parents[1]/'assets'/'models'
 PHONE_MIN_SCORE = .38
@@ -50,10 +51,13 @@ def _decode_class(output,width,height,ratio,pad_x,pad_y,category,threshold):
     scores=rows[:,4+category]
     # A different class must not be promoted to 'phone' merely because its
     # phone score also exceeds the threshold.
-    selected=(scores>=threshold)&(rows[:,4:].argmax(axis=1)==category)
+    candidates=np.flatnonzero(scores>=threshold)
+    selected=candidates[rows[candidates,4:].argmax(axis=1)==category]
     boxes=[];confidences=[]
     for row,score in zip(rows[selected],scores[selected]):
         cx,cy,w,h=map(float,row[:4])
+        if not all(map(math.isfinite, (cx,cy,w,h,score))) or score>1.:
+            continue
         x1=max(0.,min(float(width),(cx-w/2-pad_x)/ratio))
         y1=max(0.,min(float(height),(cy-h/2-pad_y)/ratio))
         x2=max(0.,min(float(width),(cx+w/2-pad_x)/ratio))
@@ -76,54 +80,32 @@ def decode_persons(output,width,height,ratio,pad_x,pad_y,threshold=PERSON_MIN_SC
     return _decode_class(output,width,height,ratio,pad_x,pad_y,0,threshold)
 
 
-def decode_yolo26(output, width, height, ratio, pad_x, pad_y):
-    """Decode the end-to-end YOLO26 Detect output [batch, detections, 6]."""
-    output = np.asarray(output)
-    if output.ndim != 3 or output.shape[0] != 1 or output.shape[2] != 6:
-        raise ValueError('Unexpected YOLO26 detection output')
-
-    phones, persons = [], []
-    for x1, y1, x2, y2, score, category in output[0]:
-        if category == 67 and PHONE_MIN_SCORE <= score <= 1.:
-            boxes = phones
-        elif category == 0 and PERSON_MIN_SCORE <= score <= 1.:
-            boxes = persons
-        else:
-            continue
-        if not np.isfinite([x1, y1, x2, y2]).all():
-            continue
-        x1 = max(0., min(width, (float(x1) - pad_x) / ratio))
-        y1 = max(0., min(height, (float(y1) - pad_y) / ratio))
-        x2 = max(0., min(width, (float(x2) - pad_x) / ratio))
-        y2 = max(0., min(height, (float(y2) - pad_y) / ratio))
-        if x2 - x1 >= 5 and y2 - y1 >= 8:
-            boxes.append(Box(x1/width, y1/height, x2/width, y2/height, float(score)))
-    return tuple(phones), tuple(persons)
-
-
 class PhoneDetector:
-    def __init__(self,path=MODEL_DIR/'phone_yolov8s.onnx',*,slice_phones=False,slice_budget=None):
-        if not Path(path).is_file():
-            raise FileNotFoundError(f'缺少检测模型 {Path(path).name}。请使用完整的应用文件夹。')
+    def __init__(self,model_dir=MODEL_DIR,*,slice_phones=True,slice_budget=None):
+        path = Path(model_dir) / DETECTOR_FILE
+        if not path.is_file():
+            raise FileNotFoundError(f'缺少检测模型 {path.name}。请使用完整的应用文件夹。')
         import onnxruntime as ort
         options=ort.SessionOptions()
         options.intra_op_num_threads=min(4,max(2,(os.cpu_count() or 4)//2))
         options.inter_op_num_threads=1
+        options.add_session_config_entry('session.intra_op.allow_spinning','0')
         self.session=ort.InferenceSession(str(path),sess_options=options,providers=['CPUExecutionProvider'])
         self.slice_phones = slice_phones
         self.slice_budget = slice_budget
         input_info=self.session.get_inputs()[0]
-        self.input_name=input_info.name;self.size=int(input_info.shape[2])
+        self.input_name=input_info.name
+        self.size=640
         output_shape = self.session.get_outputs()[0].shape
-        self.end_to_end = len(output_shape) == 3 and output_shape[-1] == 6
-        if not self.end_to_end and (len(output_shape) != 3 or output_shape[1] != 84):
-            raise ValueError(f'Unsupported detection output: {output_shape}')
+        if tuple(input_info.shape) != (1, 3, self.size, self.size) or tuple(output_shape) != (1, 84, 8400):
+            raise ValueError(f'Unexpected YOLO26s ONNX shapes: {input_info.shape}, {output_shape}')
 
     def detect(self,bgr):
         return self.detect_objects(bgr)[0]
 
-    def detect_objects(self, bgr, *, original_image=None, select_person=None):
+    def detect_objects(self, bgr, *, original_image=None, select_person=None, hand_points=()):
         """Return normalized boxes, optionally slicing the same frame before resizing."""
+        self.hand_roi = None
         started = time.perf_counter()
         phones, persons = self._detect_frame(bgr)
         if select_person is None:
@@ -134,9 +116,20 @@ class PhoneDetector:
             return phones, persons
         # The crop uses the same model input size. Leave roughly another
         # full pass of time in the live cycle before starting it.
-        if self.slice_budget is not None and time.perf_counter() - started > self.slice_budget / 2:
-            return phones, persons
+        if self.slice_budget is not None:
+            if time.perf_counter() - started > self.slice_budget / 2:
+                return phones, persons
+            # A clear full-frame candidate already covers the hand. Keep the
+            # second pass for missing/small targets, including phones on a desk.
+            h,w=bgr.shape[:2]
+            if any(p.score >= .72 and person.contains((p.x1+p.x2)/2, (p.y1+p.y2)/2, .04)
+                   and min((p.x2-p.x1)*w, (p.y2-p.y1)*h) >= 40
+                   and (not hand_points or any(p.contains(x, y, .07) for x, y in hand_points))
+                   for p in phones):
+                return phones, persons
         source = bgr if original_image is None else original_image
+        if hand_points:
+            return self._phones_with_slice(source, person, phones, hand_points=hand_points), persons
         return self._phones_with_slice(source, person, phones), persons
 
     def _detect_frame(self,bgr):
@@ -148,12 +141,10 @@ class PhoneDetector:
         image[top:top+nh,left:left+nw]=cv2.resize(bgr,(nw,nh),interpolation=cv2.INTER_LINEAR)
         tensor=np.ascontiguousarray(image[:,:,::-1].transpose(2,0,1)[None],dtype=np.float32)/255.
         output=self.session.run(None,{self.input_name:tensor})[0]
-        if self.end_to_end:
-            return decode_yolo26(output, w, h, ratio, left, top)
         return (decode_phones(output,w,h,ratio,left,top),decode_persons(output,w,h,ratio,left,top))
 
-    def _phones_with_slice(self, bgr, person, full_phones):
-        """Use one SAHI crop around the torso and nearby desk per full-frame pass."""
+    def _phones_with_slice(self, bgr, person, full_phones, hand_points=()):
+        """One native-resolution crop, guided by recent owner hand centres or wrists."""
         height, width = bgr.shape[:2]
         long_edge = max(width, height)
         person_width = (person.x2 - person.x1) * width
@@ -161,12 +152,25 @@ class PhoneDetector:
         # Leave room for hands beside the torso while keeping at least ~1.4x zoom.
         body_span = max(1.5 * person_width, .65 * person_height)
         side = max(1, round(min(.70 * long_edge, max(.45 * long_edge, body_span))))
-        crop_width, crop_height = min(width, side), min(height, side)
         center_x = (person.x1 + person.x2) * width / 2
         center_y = person.y1 * height + .62 * person_height
+        points = [(x*width, y*height) for x,y in hand_points
+                  if 0 <= x <= 1 and 0 <= y <= 1 and person.contains(x,y,.08)]
+        if points:
+            # Keep both hands if nearby. A very wide spread would put the crop
+            # in empty space, so centre on the hand closest to the torso instead.
+            points.sort(key=lambda point: math.hypot(point[0]-center_x,point[1]-center_y))
+            x0,y0 = points[0]
+            near = [(x,y) for x,y in points if max(abs(x-x0),abs(y-y0)) <= .28*long_edge]
+            xs,ys = zip(*near)
+            span = max(max(xs)-min(xs),max(ys)-min(ys))
+            side = max(1,round(min(.5*long_edge,max(.36*long_edge,span+.2*long_edge))))
+            center_x,center_y = (max(xs)+min(xs))/2,(max(ys)+min(ys))/2
+        crop_width, crop_height = min(width, side), min(height, side)
         left = max(0, min(width - crop_width, round(center_x - crop_width / 2)))
         top = max(0, min(height - crop_height, round(center_y - crop_height / 2)))
         right, bottom = left + crop_width, top + crop_height
+        self.hand_roi = Box(left/width, top/height, right/width, bottom/height) if points else None
         local_phones, _ = self._detect_frame(bgr[top:bottom, left:right])
 
         slice_phones = []
@@ -230,8 +234,7 @@ def face_measurements(landmarks,matrix,bgr,box):
 
 
 class VisionEngine:
-    def __init__(self,model_dir=MODEL_DIR,include_phone=True,*,
-                 detector_file='phone_yolov8s.onnx',slice_phones=False):
+    def __init__(self,model_dir=MODEL_DIR,include_phone=True):
         import mediapipe as mp
         self.mp=mp;self.face=None;self.hand=None;self.phone=None;self.warnings=[]
         cv2.setNumThreads(2)
@@ -240,7 +243,7 @@ class VisionEngine:
         # Read model buffers so MediaPipe can run from Chinese Windows paths.
         base=mp.tasks.BaseOptions;vision=mp.tasks.vision
         try:
-            if include_phone:self.phone=PhoneDetector(model_dir/detector_file,slice_phones=slice_phones)
+            if include_phone:self.phone=PhoneDetector(model_dir)
             self.face=vision.FaceLandmarker.create_from_options(vision.FaceLandmarkerOptions(
                 base_options=base(model_asset_buffer=(model_dir/'face_landmarker.task').read_bytes()),
                 running_mode=vision.RunningMode.VIDEO,num_faces=4,output_face_blendshapes=True,

@@ -2,10 +2,10 @@
 import logging
 import os
 from queue import Empty, Full
-from threading import Thread
+from threading import Event, Thread
 import time
 
-from .vision_profiles import DEFAULT_VISION_PROFILE, VISION_PROFILES
+from .vision_config import RTMPOSE_FILE, VISION_LABEL
 
 
 def offer(queue,item):
@@ -57,51 +57,48 @@ def enumerate_devices(output):
         output.put({'type':'devices','items':[],'error':'设备列表读取失败，可刷新重试。'})
 
 
-def run_analysis(latest,stop,output,message,model_profile=DEFAULT_VISION_PROFILE,relock=None):
-    engine=None;analysis=None;body=None;head=None
+def run_analysis(latest,stop,output,message,relock=None,ready=None):
+    engine=None;analysis=None;body=None
     try:
+        from .body_pose import RTMPoseBody
         from .vision import MODEL_DIR, VisionEngine, PhoneDetector
         from .vision_pipeline import OBJECT_INTERVAL_SECONDS, ParallelAnalysis
-        profile = VISION_PROFILES[model_profile]
         engine=VisionEngine(include_phone=False)
         if stop.is_set():return
-        phone=PhoneDetector(MODEL_DIR/profile.detector_file, slice_phones=profile.slice_phones,
-                            slice_budget=OBJECT_INTERVAL_SECONDS)
-        if profile.head_model == 'semiuhpe':
-            from .head_pose import MODEL_FILE, SemiUHPEHead
-            model_path = MODEL_DIR / MODEL_FILE
-            if not model_path.is_file():
-                raise FileNotFoundError(f'缺少头部姿态模型 {MODEL_FILE}。请使用完整的应用文件夹。')
-            head = SemiUHPEHead(model_path)
+        phone=PhoneDetector(MODEL_DIR, slice_budget=OBJECT_INTERVAL_SECONDS)
         if stop.is_set():return
-        if profile.body_model is not None:
-            from .body_pose import MEDIAPIPE_POSE_FILE, RTMPOSE_FILE, MediaPipeBody, RTMPoseBody
-
-            estimator, filename = (RTMPoseBody, RTMPOSE_FILE) if profile.body_model == 'rtmpose' else (MediaPipeBody, MEDIAPIPE_POSE_FILE)
-            model_path = MODEL_DIR / filename
-            if not model_path.is_file():
-                raise FileNotFoundError(f'缺少身体姿态模型 {filename}。请使用完整的应用文件夹。')
-            body = estimator(model_path)
+        model_path = MODEL_DIR / RTMPOSE_FILE
+        if not model_path.is_file():
+            raise FileNotFoundError(f'缺少身体姿态模型 {RTMPOSE_FILE}。请使用完整的应用文件夹。')
+        body = RTMPoseBody(model_path)
         if stop.is_set():return
-        analysis=ParallelAnalysis(latest,engine,phone,stop,lambda item:offer(output,item),body=body,head=head,relock=relock)
+        from .phone_attention import PhoneAttentionEngine
+        try:
+            attention = PhoneAttentionEngine(MODEL_DIR)
+        except Exception:
+            logging.exception('Phone attention unavailable at startup')
+            attention = None
+            message += ' · 手机判断模型不可用，已暂停手机判断'
+        if stop.is_set():return
+        analysis=ParallelAnalysis(latest,engine,phone,stop,lambda item:offer(output,item),
+                                  body=body,relock=relock,attention=attention)
         analysis.start()
-        offer(output,{'type':'ready','text':f'{message} · {profile.label}'})
+        offer(output,{'type':'ready','text':f'{message} · {VISION_LABEL}'})
+        if ready is not None:ready.set()
         stop.wait()
     except Exception as error:
         logging.exception('Local vision model startup failed')
         if not stop.is_set():
-            message = str(error) if isinstance(error, FileNotFoundError) else '已有画面，但所选本地识别方案未能启动。可切换到 YOLOv8s（轻量兼容）再试。'
+            message = str(error) if isinstance(error, FileNotFoundError) else '已有画面，但本地识别未能启动。请检查模型文件是否完整，或重新解压应用。'
             offer(output,{'type':'error','text':message})
         stop.set()
     finally:
         closed=analysis is None or analysis.close()
         if engine is not None and closed:engine.close()
         if body is not None and closed:body.close()
-        if head is not None and closed:head.close()
 
 
-def capture_loop(output,stop,source,backend=700,preview_output=None,*,native_format=False,
-                 model_profile=DEFAULT_VISION_PROFILE,relock=None):
+def capture_loop(output,stop,source,backend=700,preview_output=None,*,native_format=False,relock=None):
     cap=None;analysis_thread=None;latest=None;first_frame=False
     is_video=isinstance(source,str)
     try:
@@ -111,7 +108,6 @@ def capture_loop(output,stop,source,backend=700,preview_output=None,*,native_for
             os.environ['OPENCV_VIDEOIO_MSMF_ENABLE_HW_TRANSFORMS']='0'
         import cv2
         from .vision_pipeline import LatestFrames,RateMeter
-        slice_phones = VISION_PROFILES[model_profile].slice_phones
         previews=output if preview_output is None else preview_output
         cap=cv2.VideoCapture(source) if is_video else cv2.VideoCapture(source,backend)
         if not cap.isOpened():
@@ -150,9 +146,10 @@ def capture_loop(output,stop,source,backend=700,preview_output=None,*,native_for
             original_image = None
             if w>960 or h>720:
                 # Keep the original pixels only for the latest phone slice.
-                if slice_phones:original_image = bgr
+                original_image = bgr
                 factor=min(960/w,720/h);bgr=cv2.resize(bgr,(round(w*factor),round(h*factor)))
-            latest.publish(bgr,captured_at,original_image=original_image)
+            if not is_video or first_frame:
+                latest.publish(bgr,captured_at,original_image=original_image)
             # Preview does not wait for any model. Read the camera continuously
             # even when a model is busy, so frames cannot accumulate upstream.
             if captured_at>=next_preview:
@@ -167,8 +164,20 @@ def capture_loop(output,stop,source,backend=700,preview_output=None,*,native_for
             if not first_frame:
                 first_frame=True
                 message='视频测试中' if is_video else '摄像头已开启 · 本地识别就绪'
-                analysis_thread=Thread(target=run_analysis,args=(latest,stop,output,message,model_profile,relock),daemon=True)
+                ready = Event() if is_video else None
+                analysis_thread=Thread(target=run_analysis,args=(latest,stop,output,message,relock,ready),daemon=True)
                 analysis_thread.start()
+                if is_video:
+                    # The first frame is already visible. Hold playback during
+                    # model loading so even a short test clip starts at t=0.
+                    while not stop.is_set() and not ready.wait(.05):
+                        if not analysis_thread.is_alive():
+                            raise RuntimeError('视频识别模块未能启动。')
+                    if stop.is_set():break
+                    started = time.monotonic()
+                    next_preview = started + 1/30
+                    preview_rate = RateMeter()
+                    latest.publish(bgr,started,original_image=original_image)
             if is_video:stop.wait(max(0.,frames/fps-(time.monotonic()-started)))
     except Exception as error:
         logging.exception('Local vision worker failed')

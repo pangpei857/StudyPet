@@ -3,7 +3,7 @@ from math import floor
 import unittest
 
 from study_pet.face_tracking import PrimaryFaceTracker
-from study_pet.perception import Box,FaceFeatures,Observation,ReminderPolicy,VisionSettings,BrowCalibration
+from study_pet.perception import Box,FaceFeatures,Observation,PhoneAttention,ReminderPolicy,VisionSettings,BrowCalibration
 
 USER=Box(.25,.05,.65,.40)
 SECOND_USER=Box(.72,.08,.96,.40)
@@ -20,7 +20,8 @@ def scene(t,extra=False,phone=True,shift=0.,main=True,real=False,brow=.05,phone_
     return Observation(t,(device,) if phone else (),
         (tuple((.5+shift,.65) for _ in range(8)),),tuple(faces),
         phone_timestamp=t if phone_timestamp is None else phone_timestamp,
-        asynchronous=True,face_features=features,brow_valid=False)
+        asynchronous=True,face_features=features,brow_valid=False,
+        phone_attention=PhoneAttention(t,None,True,'looking',device) if main and phone and not extra else None)
 
 
 class FaceTrackingTests(unittest.TestCase):
@@ -57,6 +58,8 @@ class FaceTrackingTests(unittest.TestCase):
         for i in range(8,55):
             t=round(i*.1,2);step=min(2,(i-8)//3);shift=step*.025
             o=self.tracker.update(scene(t,extra=True,shift=shift))
+            if o.filtered_faces:
+                o=replace(o,phone_attention=PhoneAttention(t,o.primary_id,True,'looking',o.phones[0]))
             event=p.update(o,focus_active=True)
             if event:events.append(event.kind)
         self.assertEqual(events,['phone'])

@@ -4,14 +4,12 @@ import tempfile
 import unittest
 
 from PySide6.QtCore import QEvent
-from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QCheckBox, QPushButton
 
 from study_pet.chat_core import build_messages,explicit_reminder_request,parse_actions,validate_action
 from study_pet.chat_ui import ChatPanel
 from study_pet.history import LOCAL_ZONE
 from study_pet.schedule import ScheduleStore
-from study_pet.schedule_ui import SchedulePanel
 from study_pet.storage import Store
 from study_pet.ui import Companion
 

@@ -123,6 +123,17 @@ class ProactiveCoach:
             'care',
         )
 
+    def pending_break(self, now):
+        return self._break_event() if self._break_ready(now) and self._deliverable('break_due', now) else None
+
+    def release_break(self, event, now):
+        if (self._break_notified and self.streak_seconds >= self.settings.interval_minutes * 60
+                and self._deliverable('break_due', now)):
+            return self._record_delivery(event, now)
+
+    def consume_break(self):
+        self._break_notified = True
+
     def _record_delivery(self, event, now):
         self._last_global = now
         self._last_kind[event.kind] = now
@@ -131,13 +142,13 @@ class ProactiveCoach:
         return event
 
     def choose(self, event, *, now=None, enabled=True, visible=True, snoozed=False,
-               review=None):
+               review=None, allow_break=True):
         value = self._now(now)
         if (value is None or not self.settings.enabled or not enabled
                 or not visible or snoozed):
             return None
         # Re-evaluate a due break rather than retaining stale camera evidence.
-        if self._break_ready(value) and self._deliverable('break_due', value):
+        if allow_break and self._break_ready(value) and self._deliverable('break_due', value):
             return self._record_delivery(self._break_event(), value)
         if event is None or not getattr(event, 'kind', None):
             return None

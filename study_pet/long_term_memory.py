@@ -284,11 +284,18 @@ class LongTermMemory:
         notes = [n.get('text', '') for n in facts.get('notes', []) if n.get('text')]
         for note in notes:
             touched += bool(self.remember('note', note, topic=topic, source='session_note', source_ids=[session]))
+        if facts.get('self_tag') == '有卡点待续' or any(
+                word in note for note in notes for word in ('卡点', '还没搞懂', '下次继续', '下一步', '待解决')):
+            question = notes[-1] if notes else topic
+            if question:
+                touched += bool(self.remember('open_question', question, topic=topic,
+                                              source='session_note', source_ids=[session]))
         complete = [t for t in facts.get('chats', []) if t.get('status') == 'complete']
         for turn in complete[-3:]:
-            question = ' '.join(turn.get('question', '').split())[:120]
-            if question:
-                touched += bool(self.remember('episode', f'讨论过：{question}', topic=topic, source='chat', source_ids=[turn.get('id')]))
+            # Older summaries may contain raw questions. Never copy them into memory.
+            category = '计划拆解' if turn.get('question') == '计划拆解' else '学习问答'
+            touched += bool(self.remember('episode', f'{topic} · {category}', topic=topic,
+                                          source='chat', source_ids=[turn.get('id')]))
         if facts.get('study_seconds'):
             minutes = int(facts['study_seconds'] // 60)
             behaviors = facts.get('behaviors') or {}

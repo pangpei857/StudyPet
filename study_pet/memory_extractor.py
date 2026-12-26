@@ -90,7 +90,17 @@ class MemoryExtractor(QObject):
     def busy(self):
         return self.client.busy
 
+    def cancel_pending(self):
+        self._timer.stop()
+        self._pending.clear()
+        self._in_flight_turns.clear()
+        if self.client.busy:
+            self.client.stop()
+
     def observe_turn(self, turn_id, user_text, assistant_answer, had_schedule_only=False):
+        if self.store.get('model_privacy')=='rules' or not is_local_endpoint(
+                ChatConfig.from_dict(self.store.get('chat', {})).base_url):
+            return False
         if not self.long_memory.enabled or not self.persona.auto_learn:
             return False
         text = str(user_text or '').strip()
@@ -125,6 +135,9 @@ class MemoryExtractor(QObject):
             self._pending.clear()
             return False
         config = ChatConfig.from_dict(self.store.get('chat', {}))
+        if self.store.get('model_privacy')=='rules' or not is_local_endpoint(config.base_url):
+            self._pending.clear()
+            return False
         config.thinking = False
         try:
             config.validate()
@@ -158,6 +171,8 @@ class MemoryExtractor(QObject):
     def _on_completed(self, answer, reason):
         turns = self._in_flight_turns
         self._in_flight_turns = []
+        if not turns:
+            return
         if not self.long_memory.enabled or not self.persona.auto_learn:
             return
         try:

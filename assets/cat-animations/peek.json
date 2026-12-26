@@ -1,0 +1,36 @@
+{
+  "right": {
+    "file": "peek_right.webp",
+    "width": 340,
+    "height": 479,
+    "display_width": 138,
+    "display_height": 195,
+    "eyes": [
+      [
+        139.9,
+        210.0
+      ],
+      [
+        206.1,
+        174.4
+      ]
+    ]
+  },
+  "top": {
+    "file": "peek_top.webp",
+    "width": 340,
+    "height": 255,
+    "display_width": 158,
+    "display_height": 118,
+    "eyes": [
+      [
+        138.0,
+        133.2
+      ],
+      [
+        203.9,
+        133.4
+      ]
+    ]
+  }
+}

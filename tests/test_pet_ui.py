@@ -8,7 +8,7 @@ from PySide6.QtCore import QEvent, QPoint, QPointF, QRectF, Qt
 from PySide6.QtGui import QImage, QMouseEvent, QPainter, QWheelEvent
 from PySide6.QtTest import QSignalSpy, QTest
 from PySide6.QtWidgets import QApplication, QSystemTrayIcon
-from study_pet.cat_animation import animations, draw_cat, idle_returns, portrait
+from study_pet.cat_animation import animations, draw_cat, draw_peek, idle_returns, peek_sprites, portrait
 from study_pet.pikachu import ACTION_LABELS, ART_WIDTH, ART_HEIGHT
 from study_pet.gaze import EYE_MID_X, EYE_MID_Y, gaze_direction
 from study_pet.storage import Store
@@ -26,7 +26,8 @@ class PetInteractions(unittest.TestCase):
 
     def tearDown(self):
         c=self.c
-        for timer in (c.timer,c.pet.canvas._animation,c.pet.canvas._click_timer,c.pet._bubble_timer,c.pet._mood_timer,c.pet._screen_timer):timer.stop()
+        for timer in (c.timer,c.pet.canvas._animation,c.pet.canvas._click_timer,c.pet._bubble_timer,c.pet._mood_timer,c.pet._screen_timer,c.pet._dock_hide_timer,c.pet._dock_hover_timer):timer.stop()
+        c.pet._stop_dock_motion()
         c.pet.hide();c.panel.hide();c.pet.deleteLater();c.panel.deleteLater()
         APP.sendPostedEvents(None,QEvent.Type.DeferredDelete)
         APP.processEvents();self.temp.cleanup()
@@ -334,6 +335,184 @@ class PetInteractions(unittest.TestCase):
         self.c.toggle_topmost(False)
         self.assertFalse(pet.windowFlags() & Qt.WindowType.WindowStaysOnTopHint)
         self.assertFalse(self.c.store.get("topmost"))
+
+    def _wait_dock_idle(self,pet,timeout_ms=1500):
+        deadline=time.monotonic()+timeout_ms/1000
+        while time.monotonic()<deadline:
+            APP.processEvents()
+            if (not pet._tuck_pending
+                    and pet._dock_anim.state()==pet._dock_anim.State.Stopped
+                    and pet._peek_anim.state()==pet._peek_anim.State.Stopped
+                    and not pet._dock_hover_timer.isActive()):
+                return
+            QTest.qWait(20)
+
+    def test_edge_dock_half_hide_hover_bubble_and_restore(self):
+        pet=self.c.pet;pet.dismiss_bubble();APP.processEvents()
+        area=pet.screen().availableGeometry()
+        expanded_w,expanded_h=pet.width(),pet.height()
+        body=pet.cat_body_rect()
+
+        # Drag visible cat body to the right outer edge -> two-beat tuck into compact right-edge peeking pose.
+        pet.on_dragged(QPointF(area.right()+1-body.right()+10, area.top()+120))
+        pet.finish_drag()
+        self._wait_dock_idle(pet)
+        self.assertEqual(pet.dock_edge,'right')
+        self.assertTrue(pet._dock_hidden)
+        self.assertEqual(pet.canvas.peek_edge,'right')
+        self.assertGreater(pet.canvas._peek_amount,0.9)
+        self.assertFalse(pet.dock_bg.isVisible())
+        pw,ph=pet.peek_window_size('right')
+        self.assertEqual((pet.width(),pet.height()),(pw,ph))
+        self.assertEqual(pet.x()+pet.width(),area.right()+1)
+        self.assertTrue(area.contains(pet.geometry()))
+        self.assertEqual(self.c.store.get('dock_edge'),'right')
+        saved_pos=self.c.store.get('position')
+        self.assertLessEqual(saved_pos[0]+expanded_w,area.right()+1)
+
+        # Peeking gaze tracks toward the cursor live while tucked.
+        pet.canvas.gaze=(0.,0.)
+        left_target=pet.canvas.mapToGlobal(QPoint(-260, pet.canvas.height()//2))
+        with patch("study_pet.pikachu.QCursor.pos",return_value=left_target):
+            pet.canvas._last_frame=time.monotonic()-.2
+            pet.canvas.advance()
+        self.assertLess(pet.canvas.gaze[0],-0.4)
+
+        # Brief accidental fly-by (<90ms) does not bounce the peeking cat out.
+        pet._dock_just_tucked_until=0.0
+        APP.sendEvent(pet,QEvent(QEvent.Type.Enter))
+        APP.sendEvent(pet,QEvent(QEvent.Type.Leave))
+        QTest.qWait(140)
+        self.assertTrue(pet._dock_hidden)
+        self.assertEqual(pet.canvas.peek_edge,'right')
+
+        # Intentional hover (>=90ms) expands smoothly back to full sitting cat and dock bar.
+        APP.sendEvent(pet,QEvent(QEvent.Type.Enter))
+        self._wait_dock_idle(pet)
+        self.assertFalse(pet._dock_hidden)
+        self.assertIsNone(pet.canvas.peek_edge)
+        self.assertTrue(pet.dock_bg.isVisible())
+        self.assertEqual((pet.width(),pet.height()),(expanded_w,expanded_h))
+        self.assertEqual(pet.x()+pet.width(),area.right()+1)
+
+        # Leaving starts grace timer and tucks back into peeking pose.
+        with patch.object(pet,'underMouse',return_value=False):
+            APP.sendEvent(pet,QEvent(QEvent.Type.Leave))
+            pet._maybe_tuck_dock()
+        self._wait_dock_idle(pet)
+        self.assertTrue(pet._dock_hidden)
+        self.assertEqual(pet.canvas.peek_edge,'right')
+        self.assertFalse(pet.dock_bg.isVisible())
+
+        # Scaling while peeking resizes the compact peek window and keeps it flush on edge.
+        pet.set_scale(125);APP.processEvents()
+        self.assertEqual((pet.width(),pet.height()),pet.peek_window_size('right',125))
+        self.assertEqual(pet.x()+pet.width(),area.right()+1)
+        pet.set_scale(100);APP.processEvents()
+        self.assertEqual((pet.width(),pet.height()),(pw,ph))
+
+        # Showing a bubble expands the cat out; dismissing schedules tuck back into peek mode.
+        pet.say('该喝口水啦','care')
+        self._wait_dock_idle(pet)
+        self.assertFalse(pet._dock_hidden)
+        self.assertIsNone(pet.canvas.peek_edge)
+        self.assertTrue(pet.bubble.isVisible())
+        with patch.object(pet,'underMouse',return_value=False):
+            pet.dismiss_bubble()
+            self.assertTrue(pet._dock_hide_timer.isActive())
+            pet._maybe_tuck_dock()
+        self._wait_dock_idle(pet)
+        self.assertTrue(pet._dock_hidden)
+        self.assertEqual(pet.canvas.peek_edge,'right')
+
+        # Dragging to the left outer edge switches dock edge to mirrored left peek.
+        pet.on_dragged(QPointF(area.left()-body.left()-5, area.top()+140))
+        pet.finish_drag()
+        self._wait_dock_idle(pet)
+        self.assertEqual(pet.dock_edge,'left')
+        self.assertTrue(pet._dock_hidden)
+        self.assertEqual(pet.canvas.peek_edge,'left')
+        self.assertEqual(pet.x(),area.left())
+        self.assertTrue(area.contains(pet.geometry()))
+
+        # Dragging to the top outer edge switches dock edge to top peek.
+        pet.on_dragged(QPointF(area.center().x()-expanded_w/2, area.top()-body.top()-5))
+        pet.finish_drag()
+        self._wait_dock_idle(pet)
+        self.assertEqual(pet.dock_edge,'top')
+        self.assertTrue(pet._dock_hidden)
+        self.assertEqual(pet.canvas.peek_edge,'top')
+        self.assertEqual(pet.y(),area.top())
+        self.assertTrue(area.contains(pet.geometry()))
+
+        # Disabling edge dock undocks cleanly onto the screen and persists setting.
+        self.c.toggle_edge_dock(False)
+        self._wait_dock_idle(pet)
+        self.assertIsNone(pet.dock_edge)
+        self.assertFalse(pet._dock_hidden)
+        self.assertIsNone(pet.canvas.peek_edge)
+        self.assertTrue(pet.dock_bg.isVisible())
+        self.assertEqual((pet.width(),pet.height()),(expanded_w,expanded_h))
+        self.assertTrue(area.contains(pet.geometry()))
+        self.assertFalse(self.c.store.get('edge_dock'))
+        self.assertIsNone(self.c.store.get('dock_edge'))
+
+        # Re-enabling, docking, then recover_pet() undocks back to bottom-right at full size.
+        self.c.toggle_edge_dock(True)
+        pet.on_dragged(QPointF(area.right()+1-body.right()+10, area.top()+120))
+        pet.finish_drag()
+        self._wait_dock_idle(pet)
+        self.assertEqual(pet.dock_edge,'right')
+        self.assertEqual(pet.canvas.peek_edge,'right')
+        self.c.recover_pet()
+        self.assertIsNone(pet.dock_edge)
+        self.assertFalse(pet._dock_hidden)
+        self.assertIsNone(pet.canvas.peek_edge)
+        self.assertEqual((pet.width(),pet.height()),(expanded_w,expanded_h))
+        self.assertTrue(area.contains(pet.geometry()))
+
+    def test_peek_sprites_render_cleanly_for_all_three_edges(self):
+        sprites=peek_sprites()
+        self.assertEqual(set(sprites.keys()),{'left','right','top'})
+        for edge in ('right','left','top'):
+            s=sprites[edge]
+            img=QImage(s.display_width,s.display_height,QImage.Format.Format_ARGB32)
+            for blink in (0.0, 0.9):
+                img.fill(Qt.GlobalColor.transparent)
+                p=QPainter(img)
+                draw_peek(p,QRectF(img.rect()),edge,seconds=0.8,gaze=(-0.5,0.2),peek_amount=1.0,blink=blink)
+                p.end()
+                # Outer free corner stays transparent while cat center is opaque.
+                free_corner=(0,0) if edge=='right' else (img.width()-1,0) if edge=='left' else (0,img.height()-1)
+                self.assertEqual(img.pixelColor(*free_corner).alpha(),0,(edge,blink,free_corner))
+                self.assertGreater(img.pixelColor(img.width()//2,img.height()//2).alpha(),200,(edge,blink))
+
+    def test_edge_dock_persists_across_restart_and_skips_inner_monitor_seam(self):
+        pet=self.c.pet;pet.dismiss_bubble();APP.processEvents()
+        area=pet.screen().availableGeometry()
+        body=pet.cat_body_rect()
+        # Mock an inner seam on the right edge -> should NOT dock right.
+        with patch.object(pet,'_edge_is_outer',side_effect=lambda a,edge: edge!='right'):
+            pet.on_dragged(QPointF(area.right()+1-body.right()+10, area.top()+120))
+            pet.finish_drag()
+            self.assertIsNone(pet.dock_edge)
+
+        # Dock left and verify fresh Companion restores left docked state.
+        pet.on_dragged(QPointF(area.left()-body.left(), area.top()+120))
+        pet.finish_drag()
+        QTest.qWait(520)
+        self.assertEqual(self.c.store.get('dock_edge'),'left')
+        restarted=Companion(Store(Path(self.temp.name)),tray_enabled=False)
+        try:
+            self.assertEqual(restarted.pet.dock_edge,'left')
+            self.assertTrue(restarted.pet.edge_dock_enabled)
+        finally:
+            for timer in (restarted.timer,restarted.pet.canvas._animation,restarted.pet.canvas._click_timer,
+                          restarted.pet._bubble_timer,restarted.pet._mood_timer,restarted.pet._screen_timer,
+                          restarted.pet._dock_hide_timer,restarted.pet._dock_hover_timer):timer.stop()
+            restarted.pet._stop_dock_motion()
+            restarted.pet.hide();restarted.panel.hide();restarted.pet.deleteLater();restarted.panel.deleteLater()
+            APP.sendPostedEvents(None,QEvent.Type.DeferredDelete);APP.processEvents()
 
 
 if __name__=="__main__":unittest.main()

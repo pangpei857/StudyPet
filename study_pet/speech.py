@@ -247,7 +247,6 @@ class LocalSpeech(QObject):
 
     def _start_sensevoice_capture(self):
         self._session_id += 1
-        sid = self._session_id
         self.mode = "capture"
         cancel_evt = threading.Event()
         self._asr_cancel = cancel_evt

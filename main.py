@@ -12,13 +12,11 @@ if __name__=='__main__':
 
 from PySide6.QtCore import QStandardPaths, QTimer
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
-from PySide6.QtGui import QColor, QFont, QPalette
 from PySide6.QtWidgets import QApplication
 
 from study_pet.cat_animation import pet_icon
 from study_pet.storage import Store
 from study_pet.ui import Companion, apply_theme
-from study_pet.vision_profiles import DEFAULT_VISION_PROFILE, VISION_PROFILES
 
 
 def run_desktop(app, directory):
@@ -117,14 +115,12 @@ def main():
     parser.add_argument('--open-chat',action='store_true',help='Open the DeepSeek chat panel')
     parser.add_argument('--live-camera', action='store_true', help='Also open a physical camera during the vision smoke test')
     parser.add_argument('--vision-fixtures',type=Path)
-    parser.add_argument('--vision-profile', choices=tuple(VISION_PROFILES), default=DEFAULT_VISION_PROFILE,
-                        help='Model profile used for --vision-smoke-test')
     parser.add_argument("--preview-path",type=Path)
     parser.add_argument("--quit",action="store_true",help="Gracefully close the running companion")
     parser.add_argument("--profile-dir",type=Path,help="Use a separate local profile for desktop interaction testing")
     args=parser.parse_args()
     app=QApplication(sys.argv);app.setApplicationName("MomoStudyPet")
-    app.setOrganizationName("Momo");app.setApplicationDisplayName("猫咪学习搭子")
+    app.setApplicationVersion("2.0.0");app.setOrganizationName("Momo");app.setApplicationDisplayName("猫咪学习搭子")
     app.setQuitOnLastWindowClosed(False)
     apply_theme(app)
     app.setWindowIcon(pet_icon())
@@ -184,10 +180,10 @@ def main():
                     run(companion,args.preview_path)
                 elif args.vision_smoke_test:
                     from study_pet.vision_smoke import run
-                    run(companion,args.preview_path,args.vision_fixtures,args.vision_profile)
+                    run(companion,args.preview_path,args.vision_fixtures)
                     if args.live_camera:
                         from study_pet.vision_smoke import check_camera
-                        check_camera(companion.vision_controller, args.vision_profile, args.preview_path)
+                        check_camera(companion.vision_controller, args.preview_path)
                 else:smoke_test(companion,args.preview_path)
             except Exception:
                 import traceback;traceback.print_exc();result["code"]=1

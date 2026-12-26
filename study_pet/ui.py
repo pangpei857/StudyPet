@@ -1,15 +1,16 @@
 import random
 from threading import Event, Thread
+from uuid import uuid4
 import time
 import numpy as np
-from PySide6.QtCore import QPoint, QPointF, QRect, QRectF, QSize, Qt, QTimer, Signal
+from PySide6.QtCore import QEasingCurve, QPoint, QPointF, QRect, QRectF, QSize, Qt, QTimer, QVariantAnimation, Signal
 from PySide6.QtGui import QActionGroup, QColor, QFont, QPainter, QPainterPath, QPen, QPolygonF, QShortcut, QKeySequence
 from PySide6.QtWidgets import (QApplication, QButtonGroup, QCheckBox, QFileDialog, QFrame, QHBoxLayout,
     QLabel, QLineEdit, QMenu, QMessageBox, QProxyStyle, QPushButton, QScrollArea, QStyle, QStyleFactory,
     QSystemTrayIcon, QTabWidget, QVBoxLayout, QWidget)
 
 from .camera_ui import TimeSpinBox
-from .cat_animation import animations as cat_animations, pet_icon
+from .cat_animation import animations as cat_animations, peek_sprites, pet_icon
 from .pikachu import PetCanvas, ACTION_LABELS
 from .focus import FocusSession, Status
 from .storage import Store
@@ -19,9 +20,11 @@ from .music_core import MusicState,MusicVisibility
 from .music_ui import MusicCard
 from .music_service import MusicController
 from .proactive import ProactiveCoach
-from .care_reflection import CareContext, CareReflection
+from .care_reflection import CareContext, CareReflection, ImplicitCueContext
+from .care_delivery import CareDelivery
 from .care_strategy import CareTiming, MODE_LABELS, SighEvidence
 from .support_memory import SupportMemory
+from .support_policy import CHAT_PROTECTION_SECONDS
 from .long_term_memory import LongTermMemory
 from .persona_profile import PersonaProfile
 from .memory_extractor import MemoryExtractor
@@ -554,12 +557,12 @@ class Bubble(QWidget):
         self.close_button.setAccessibleName("关闭气泡")
         self.close_button.setCursor(Qt.CursorShape.PointingHandCursor)
         self.close_button.clicked.connect(self.dismissed)
-        self.reminder_id=None;self.reminder_kind=None
+        self.reminder_id=None;self.reminder_kind=None;self.strategy=''
         self.actions=QWidget(self);self.action_buttons={}
         for key,title in [('research','我在查资料'),('false_positive','这次识别错了'),('snooze','稍后提醒'),
                           ('rest_now','休息 5 分钟'),('later','再学 10 分钟'),('dismiss','这次先不用'),
-                          ('help','帮我拆解问题'),('thinking','我在认真思考'),('paper','我在看书写题'),
-                          ('talk','想聊一聊'),('schedule_done','标记已完成'),
+                          ('help','帮我拆一步'),('thinking','我在思考'),('paper','我在看书写题'),
+                          ('talk','先听我说'),('refocus','回到目标'),('helpful','有帮助'),('downgrade_silent','改为无声'),('schedule_done','标记已完成'),
                           ('schedule_snooze','10分钟后再问'),('schedule_focus','开始这项专注'),
                           ('schedule_ack','知道了')]:
             button=QPushButton(title,self.actions);button.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -571,19 +574,27 @@ class Bubble(QWidget):
     def respond(self,response):
         if self.reminder_id:self.response_requested.emit(self.reminder_id,response)
 
-    def set_actions(self,reminder=None):
+    def set_actions(self,reminder=None,strategy=''):
+        self.strategy=strategy
+        self.action_buttons['help'].setText({'check':'给个自检题','refocus':'回到目标'}.get(strategy,'帮我拆一步'))
+        self.action_buttons['refocus'].setText({'check':'给个自检题','hint':'帮我拆一步'}.get(strategy,'回到目标'))
         self.reminder_id,self.reminder_kind=reminder if reminder else (None,None)
         self.actions.setVisible(bool(self.reminder_id))
         visible={key for row in self.action_rows() for key in row}
         for key,button in self.action_buttons.items():button.setVisible(key in visible)
 
     def action_rows(self):
-        if self.reminder_kind=='schedule_due':return [('schedule_done','schedule_snooze'),('schedule_focus','schedule_ack')]
-        if self.reminder_kind=='break_due':return [('rest_now',),('later','dismiss')]
-        if self.reminder_kind in {'care','sigh','confused'}:return [('help','talk'),('thinking','snooze'),('false_positive',)]
-        if self.reminder_kind=='distracted':return [('research','rest_now'),('false_positive','snooze')]
-        if self.reminder_kind=='head_down':return [('paper',),('false_positive','snooze')]
-        if self.reminder_kind=='phone':return [('research',),('false_positive','snooze')]
+        if self.reminder_kind in {'sneeze','cough','hydrate'}:return [('helpful','downgrade_silent'),('false_positive','snooze')]
+        if self.reminder_kind=='schedule_due':return [('schedule_focus',),('schedule_done','schedule_snooze'),('schedule_ack',)]
+        if self.reminder_kind=='break_due':return [('rest_now',),('later','dismiss'),('downgrade_silent',)]
+        if self.reminder_kind in {'care','sigh','confused'}:
+            first=('talk','help') if self.strategy=='listen' else ('help','talk')
+            return [first,('thinking','snooze'),('false_positive','downgrade_silent')]
+        if self.reminder_kind=='distracted':
+            first=('rest_now','refocus') if self.strategy=='rest' else ('refocus','rest_now')
+            return [first,('research','snooze'),('false_positive','downgrade_silent')]
+        if self.reminder_kind=='head_down':return [('paper','downgrade_silent'),('false_positive','snooze')]
+        if self.reminder_kind=='phone':return [('research','refocus'),('false_positive','snooze'),('downgrade_silent',)]
         return [('false_positive','snooze')]
 
     def actions_height(self):
@@ -735,13 +746,29 @@ class PetWindow(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
         self.scale_percent=100;self.menu=None
         self.bubbles_enabled=True;self.position_locked=False;self._layout_ready=False;self._paused_bubble_time=0
+        self.edge_dock_enabled=True;self.dock_edge=None;self._dock_hidden=False;self._dragging=False
+        self._dock_just_tucked_until=0.0;self._dock_axis_pos=None;self._tuck_pending=False;self._pointer_inside=False
+        self._expanded_anchor_y=0
+        self._keep_expanded_check=None
+        self._dock_hide_timer=QTimer(self);self._dock_hide_timer.setSingleShot(True);self._dock_hide_timer.setInterval(450)
+        self._dock_hide_timer.timeout.connect(self._maybe_tuck_dock)
+        self._dock_hover_timer=QTimer(self);self._dock_hover_timer.setSingleShot(True);self._dock_hover_timer.setInterval(90)
+        self._dock_hover_timer.timeout.connect(self._expand_from_hover)
+        self._dock_anim=QVariantAnimation(self);self._dock_anim.setDuration(220)
+        self._dock_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._dock_anim.valueChanged.connect(self._apply_dock_anim_pos)
+        self._dock_anim.finished.connect(self._on_dock_anim_finished)
+        self._peek_anim=QVariantAnimation(self);self._peek_anim.setDuration(280)
+        peek_curve=QEasingCurve(QEasingCurve.Type.OutBack);peek_curve.setOvershoot(1.25)
+        self._peek_anim.setEasingCurve(peek_curve)
+        self._peek_anim.valueChanged.connect(lambda value:self.canvas.set_peek_amount(float(value)))
         self.bubble=Bubble(self)
         self.canvas=PetCanvas(self)
         self.canvas.stackUnder(self.bubble)
         self.canvas.touched.connect(self.touched)
         self.canvas.double_clicked.connect(self.open_chat)
-        self.canvas.setToolTip('双击打开聊天，拖动移动，滚轮缩放')
-        self.canvas.dragged.connect(self.move_bounded)
+        self.canvas.setToolTip('双击打开聊天，拖动移动（靠边可半隐藏停靠），滚轮缩放')
+        self.canvas.dragged.connect(self.on_dragged)
         self.canvas.drag_finished.connect(self.finish_drag)
         self.canvas.scale_requested.connect(lambda step:self.set_scale(self.scale_percent+step*10))
         self.dock_bg=_PetDockBar(self)
@@ -786,15 +813,25 @@ class PetWindow(QWidget):
         self.dismiss_shortcut=QShortcut(QKeySequence('Escape'),self)
         self.dismiss_shortcut.activated.connect(self.dismiss_bubble)
 
-    def say(self, text, mood="encourage", milliseconds=8000,reminder=None):
-        self.bubble.set_actions(reminder)
+    def say(self, text, mood="encourage", milliseconds=8000,reminder=None,strategy=''):
+        was_tucked=bool(self.bubbles_enabled and self.dock_edge and (self._dock_hidden or self._tuck_pending))
+        if self.bubbles_enabled and self.dock_edge:
+            self._dock_hide_timer.stop();self._dock_hover_timer.stop()
+        if was_tucked:
+            self._stop_dock_motion()
+            self._dock_hidden=False;self.canvas.set_peek(None)
+        self.bubble.set_actions(reminder,strategy)
         self.bubble.set_message(text)
         self._bubble_mood=mood if self.bubbles_enabled else None
-        self.layout_pet(keep_anchor=True)
+        self.layout_pet(keep_anchor=not was_tucked)
         duration = self.canvas.set_action(mood, min(milliseconds,5500))
         self._mood_timer.start(duration)
         if not self.bubbles_enabled:
             self.dismiss_bubble();return
+        if was_tucked:
+            end_pos=self.pos()
+            area=self._dock_screen_area(end_pos)
+            self._animate_move(self._expand_slide_start(self.dock_edge,end_pos,area=area),end_pos,duration=220,curve=QEasingCurve.Type.OutCubic)
         self.bubble.show()
         duration=max(milliseconds,min(30000,2500+len(self.bubble.label.text())*100))
         self._paused_bubble_time=duration
@@ -808,6 +845,8 @@ class PetWindow(QWidget):
         self.bubble.set_actions()
         if self._layout_ready and had_content:
             self.bubble.set_message('');self.layout_pet(keep_anchor=True)
+        if self.dock_edge and not self._dock_hidden and not self._dragging:
+            self._dock_hide_timer.start()
 
     def pause_bubble_on_hover(self,inside):
         if inside and self._bubble_timer.isActive():
@@ -837,7 +876,7 @@ class PetWindow(QWidget):
     def refresh_music_visibility(self):
         visible=self._music_display.visible(self._music_state)
         if visible!=self._music_visible:
-            self._music_visible=visible;self.music_card.setVisible(visible)
+            self._music_visible=visible;self.music_card.setVisible(visible and not self._dock_hidden)
             self.layout_pet(keep_anchor=True);self.ensure_on_screen()
         if visible and self._music_state.status=='paused':
             if not self._music_timer.isActive():self._music_timer.start()
@@ -863,17 +902,35 @@ class PetWindow(QWidget):
         self.todo_badge.setText(f'待办 {count}' if count>0 else '待办')
 
     def layout_pet(self,keep_anchor=False):
-        anchor=self.foot_anchor() if keep_anchor and self._layout_ready else None
+        was_compact=self.canvas.peek_edge is not None
+        anchor=self.foot_anchor() if (keep_anchor and self._layout_ready and not was_compact) else None
         f=self.scale_percent/100
         width,height,bubble_height,canvas_y,badge_y,canvas_width,canvas_height=self.layout_size(self.scale_percent)
+        dock_pad_y=max(3,round(4*f));bar_h=round(30*f)
+        dock_y=badge_y-dock_pad_y;dock_h=bar_h+2*dock_pad_y+2
+        self._expanded_anchor_y=dock_y+dock_h+round(2*f)
+        if self.dock_edge is not None and self._dock_hidden:
+            pw,ph=self.peek_window_size(self.dock_edge)
+            self.setFixedSize(pw,ph)
+            self.canvas.setGeometry(0,0,pw,ph)
+            if self.canvas.peek_edge!=self.dock_edge:
+                self.canvas.set_peek(self.dock_edge,self.canvas._peek_amount)
+            self.bubble.hide()
+            self._anchor_y=ph
+            self._layout_ready=True
+            self._sync_dock_chrome()
+            area=self._dock_screen_area()
+            self.move(self._dock_target_pos(self.dock_edge,True,area=area))
+            return
+        if self.canvas.peek_edge is not None:
+            self.canvas.set_peek(None)
         bubble_width=self.bubble.preferred_width
         music_width=round(260*f)
         self.setFixedSize(width,height)
         self.bubble.setGeometry((width-bubble_width)//2,round(3*f),bubble_width,bubble_height)
         self.bubble.layout_contents()
         self.canvas.setGeometry((width-canvas_width)//2,canvas_y,canvas_width,canvas_height)
-        dock_pad_x=max(5,round(6*f));dock_pad_y=max(3,round(4*f))
-        bar_h=round(30*f);gap=max(3,round(4*f))
+        dock_pad_x=max(5,round(6*f));gap=max(3,round(4*f))
         chat_w=round(60*f);todo_w=round(70*f);focus_w=round(156*f)
         total_w=chat_w+todo_w+focus_w+2*gap
         max_inner=width-2*dock_pad_x-4
@@ -883,15 +940,13 @@ class PetWindow(QWidget):
             focus_w=max(64,max_inner-2*gap-chat_w-todo_w)
             total_w=chat_w+todo_w+focus_w+2*gap
         left=(width-total_w)//2
-        dock_y=badge_y-dock_pad_y
-        dock_h=bar_h+2*dock_pad_y+2
         self.dock_bg.setGeometry(left-dock_pad_x,dock_y,total_w+2*dock_pad_x,dock_h)
         self.chat_badge.setGeometry(left,badge_y,chat_w,bar_h)
         self.todo_badge.setGeometry(left+chat_w+gap,badge_y,todo_w,bar_h)
         self.badge.setGeometry(left+chat_w+todo_w+2*gap,badge_y,focus_w,bar_h)
         self.dock_bg.raise_()
         for btn in (self.chat_badge,self.todo_badge,self.badge):btn.raise_()
-        self._anchor_y=dock_y+dock_h+round(2*f)
+        self._anchor_y=self._expanded_anchor_y
         self.music_card.setGeometry((width-music_width)//2,self._anchor_y+round(6*f),music_width,round(96*f))
         self.music_card.set_scale(f)
         radius=round(15*f);font_px=max(11,round(12*f))
@@ -911,35 +966,366 @@ class PetWindow(QWidget):
         self.todo_badge.setStyleSheet(pill_style)
         self.badge.setStyleSheet(pill_style)
         self._layout_ready=True
-        if anchor is not None:self.move_to_anchor(anchor)
+        self._sync_dock_chrome()
+        if self.dock_edge is not None:
+            if anchor is not None:
+                ref=QPoint(int(round(anchor.x()-self.width()/2)),int(round(anchor.y()-self._anchor_y)))
+                area=self._dock_screen_area(ref)
+                pos=self._dock_target_pos(self.dock_edge,False,area=area,ref_pos=ref)
+            else:
+                area=self._dock_screen_area()
+                pos=self._dock_target_pos(self.dock_edge,False,area=area)
+            self.move(pos)
+            self._capture_dock_axis(self.dock_edge,pos,hidden=False)
+        elif anchor is not None:
+            self.move_to_anchor(anchor)
 
     def set_scale(self,percent):
-        area=safe_available_geometry(self)
+        area=self._dock_screen_area() if self.dock_edge else safe_available_geometry(self)
         percent=max(70,min(160,int(percent)))
         while percent>70:
             width,height,*_=self.layout_size(percent)
             if width<=area.width()-12 and height<=area.height()-12:break
             percent-=1
         if percent==self.scale_percent:return
-        anchor=self.foot_anchor()
-        self.scale_percent=percent;self.layout_pet()
-        self.move_to_anchor(anchor)
+        anchor=None if self.dock_edge is not None else self.foot_anchor()
+        self.scale_percent=percent;self.layout_pet(keep_anchor=False)
+        if anchor is not None:
+            self.move_to_anchor(anchor)
         self.scale_changed.emit(percent)
 
     def set_topmost(self,enabled):
-        visible=self.isVisible();anchor=self.foot_anchor()
+        visible=self.isVisible();edge=self.dock_edge
+        if edge is not None and self._tuck_pending:
+            self._stop_dock_motion()
+            self._enter_peek_pose(animate=False)
+        hidden=self._dock_hidden
+        anchor=None if edge is not None else self.foot_anchor()
+        target=self._dock_target_pos(edge,hidden,area=self._dock_screen_area()) if edge is not None else None
         self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint,enabled)
-        self.move_to_anchor(anchor)
-        if visible:self.show();self.move_to_anchor(anchor)
+        if target is not None:
+            self.move(target)
+            if visible:self.show();self.move(target)
+        else:
+            self.move_to_anchor(anchor)
+            if visible:self.show();self.move_to_anchor(anchor)
+
+    def peek_window_size(self,edge,percent=None):
+        f=(self.scale_percent if percent is None else percent)/100
+        sprite=peek_sprites().get(edge)
+        if sprite is None:
+            return ((max(64,round(138*f)),max(56,round(195*f))) if edge in {'left','right'}
+                    else (max(64,round(158*f)),max(56,round(118*f))))
+        return max(64,round(sprite.display_width*f)),max(56,round(sprite.display_height*f))
+
+    def _normal_body_rect(self,percent=None):
+        p=self.scale_percent if percent is None else percent
+        width,_height,_bh,canvas_y,_by,canvas_width,canvas_height=self.layout_size(p)
+        cx=(width-canvas_width)//2
+        return QRectF(cx+canvas_width*0.31,canvas_y+canvas_height*0.27,canvas_width*0.41,canvas_height*0.65)
+
+    def cat_body_rect(self):
+        if self.canvas.peek_edge is not None:
+            return self._normal_body_rect()
+        c=self.canvas.geometry()
+        return QRectF(c.x()+c.width()*0.31,c.y()+c.height()*0.27,c.width()*0.41,c.height()*0.65)
+
+    @staticmethod
+    def _edge_is_outer(area,edge):
+        strip={
+            'left':QRect(area.left()-12,area.top()+16,12,max(1,area.height()-32)),
+            'right':QRect(area.right()+1,area.top()+16,12,max(1,area.height()-32)),
+            'top':QRect(area.left()+16,area.top()-12,max(1,area.width()-32),12),
+            'bottom':QRect(area.left()+16,area.bottom()+1,max(1,area.width()-32),12),
+        }.get(edge)
+        if strip is None:return False
+        for screen in QApplication.screens():
+            geom=screen.geometry()
+            if geom.contains(area.center()):continue
+            if geom.intersects(strip):return False
+        return True
+
+    def _dock_screen_area(self,pos=None):
+        p=self.pos() if pos is None else pos
+        if pos is None and self.canvas.peek_edge is not None:
+            probe=QPoint(p.x()+self.width()//2,p.y()+self.height()//2)
+            return safe_available_geometry(self,probe)
+        body=self._normal_body_rect()
+        if self.dock_edge=='left':
+            probe=QPoint(int(round(p.x()+body.right()-10)),int(round(p.y()+body.center().y())))
+        elif self.dock_edge=='right':
+            probe=QPoint(int(round(p.x()+body.left()+10)),int(round(p.y()+body.center().y())))
+        elif self.dock_edge=='top':
+            probe=QPoint(int(round(p.x()+body.center().x())),int(round(p.y()+body.bottom()-10)))
+        else:
+            probe=QPoint(int(round(p.x()+body.center().x())),int(round(p.y()+body.center().y())))
+        return safe_available_geometry(self,probe)
+
+    def _axis_for_pos(self,edge,pos,hidden=False):
+        if hidden:
+            pw,ph=self.peek_window_size(edge)
+            return pos.y()+ph*0.5 if edge in {'left','right'} else pos.x()+pw*0.5
+        body=self._normal_body_rect()
+        return pos.y()+body.top()+body.height()*0.45 if edge in {'left','right'} else pos.x()+body.center().x()
+
+    def _capture_dock_axis(self,edge,pos=None,hidden=None):
+        if edge not in {'left','right','top'}:return
+        p=self.pos() if pos is None else pos
+        is_hidden=(self.canvas.peek_edge is not None) if hidden is None else hidden
+        self._dock_axis_pos=self._axis_for_pos(edge,p,hidden=is_hidden)
+
+    def _dock_target_pos(self,edge,hidden,*,area=None,ref_pos=None,axis=None):
+        p=self.pos() if ref_pos is None else ref_pos
+        area=area or self._dock_screen_area(p if ref_pos is not None else None)
+        w,h=(self.peek_window_size(edge) if hidden else self.layout_size(self.scale_percent)[:2])
+        if axis is None:
+            if ref_pos is not None:
+                axis=self._axis_for_pos(edge,ref_pos,hidden=False)
+            elif self._dock_axis_pos is not None:
+                axis=self._dock_axis_pos
+            else:
+                axis=self._axis_for_pos(edge,p,hidden=(self.canvas.peek_edge is not None))
+        body=self._normal_body_rect()
+        if edge in {'left','right'}:
+            offset=h*0.5 if hidden else (body.top()+body.height()*0.45)
+            y=max(area.top(),min(int(round(axis-offset)),max(area.top(),area.bottom()-h+1)))
+            x=area.left() if edge=='left' else max(area.left(),area.right()-w+1)
+            return QPoint(x,y)
+        if edge=='top':
+            offset=w*0.5 if hidden else body.center().x()
+            x=max(area.left(),min(int(round(axis-offset)),max(area.left(),area.right()-w+1)))
+            return QPoint(x,area.top())
+        return QPoint(max(area.left(),min(int(p.x()),max(area.left(),area.right()-w+1))),
+                      max(area.top(),min(int(p.y()),max(area.top(),area.bottom()-h+1))))
+
+    def _tuck_slide_end(self,edge,start_pos,*,area=None):
+        area=area or self._dock_screen_area(start_pos)
+        body=self._normal_body_rect()
+        if edge=='right':
+            return QPoint(int(round(area.right()+1-body.left()-body.width()*0.25)),start_pos.y())
+        if edge=='left':
+            return QPoint(int(round(area.left()-body.right()+body.width()*0.25)),start_pos.y())
+        if edge=='top':
+            return QPoint(start_pos.x(),int(round(area.top()-body.bottom()+body.height()*0.25)))
+        return start_pos
+
+    def _expand_slide_start(self,edge,end_pos,*,area=None):
+        area=area or self._dock_screen_area(end_pos)
+        body=self._normal_body_rect()
+        if edge=='right':
+            return QPoint(int(round(area.right()+1-body.left()-body.width()*0.42)),end_pos.y())
+        if edge=='left':
+            return QPoint(int(round(area.left()-body.right()+body.width()*0.42)),end_pos.y())
+        if edge=='top':
+            return QPoint(end_pos.x(),int(round(area.top()-body.bottom()+body.height()*0.42)))
+        return end_pos
+
+    def _sync_dock_chrome(self):
+        show_chrome=not self._dock_hidden
+        for widget in (self.dock_bg,self.chat_badge,self.todo_badge,self.badge):
+            widget.setVisible(show_chrome)
+        self.music_card.setVisible(show_chrome and self._music_visible)
+
+    def _stop_dock_motion(self):
+        self._tuck_pending=False
+        self._dock_anim.stop()
+        self._peek_anim.stop()
+
+    def _apply_dock_anim_pos(self,value):
+        if isinstance(value,QPoint):self.move(value)
+        elif isinstance(value,QPointF):self.move(value.toPoint())
+
+    def _animate_move(self,start,end,*,duration=220,curve=QEasingCurve.Type.OutCubic):
+        self._dock_anim.stop()
+        self._dock_anim.setDuration(duration)
+        self._dock_anim.setEasingCurve(curve)
+        if start==end:
+            self.move(end)
+            if self._tuck_pending:
+                self._on_dock_anim_finished()
+            return
+        self._dock_anim.setStartValue(start)
+        self._dock_anim.setEndValue(end)
+        self._dock_anim.start()
+
+    def _on_dock_anim_finished(self):
+        if not self._tuck_pending:
+            return
+        self._tuck_pending=False
+        if (not self.dock_edge or not self.edge_dock_enabled or self._dragging
+                or self.bubble.isVisible() or (self._keep_expanded_check and self._keep_expanded_check())):
+            return
+        self._enter_peek_pose(animate=True)
+
+    def _enter_peek_pose(self,*,animate=True):
+        self._peek_anim.stop()
+        self._dock_hidden=True
+        self.canvas.set_peek(self.dock_edge,0.0 if animate else 1.0)
+        self.layout_pet(keep_anchor=False)
+        if animate:
+            self._peek_anim.setStartValue(0.0)
+            self._peek_anim.setEndValue(1.0)
+            self._peek_anim.start()
+        else:
+            self.canvas.set_peek_amount(1.0)
+
+    def set_edge_dock_enabled(self,enabled):
+        self.edge_dock_enabled=bool(enabled)
+        if not self.edge_dock_enabled and self.dock_edge is not None:
+            self.undock(animate=True)
+
+    def dock_to_edge(self,edge,*,hide=True,animate=True):
+        if edge not in {'left','right','top'} or not self.edge_dock_enabled:return False
+        area=self._dock_screen_area()
+        if not self._edge_is_outer(area,edge):return False
+        self._dock_hide_timer.stop();self._dock_hover_timer.stop();self._stop_dock_motion()
+        self._capture_dock_axis(edge,self.pos(),hidden=(self.canvas.peek_edge is not None))
+        self.dock_edge=edge
+        should_hide=bool(hide) and not self.bubble.isVisible() and not (self._keep_expanded_check and self._keep_expanded_check())
+        if should_hide:
+            return self.tuck_dock(animate=animate)
+        self._dock_hidden=False;self.canvas.set_peek(None)
+        start=self.pos()
+        self.layout_pet(keep_anchor=False)
+        target=self.pos()
+        if animate and start!=target:
+            self._animate_move(start,target,duration=220,curve=QEasingCurve.Type.OutCubic)
+        return True
+
+    def expand_dock(self,*,animate=True):
+        self._dock_hide_timer.stop();self._dock_hover_timer.stop();self._stop_dock_motion()
+        if self.dock_edge is None:
+            if self._dock_hidden or self.canvas.peek_edge is not None:
+                self._dock_hidden=False;self.canvas.set_peek(None);self.layout_pet(keep_anchor=False)
+            return
+        was_hidden=self._dock_hidden or self.canvas.peek_edge is not None
+        area=self._dock_screen_area()
+        if self._dock_axis_pos is None:
+            self._capture_dock_axis(self.dock_edge,self.pos(),hidden=was_hidden)
+        start_prev=self.pos()
+        self._dock_hidden=False;self.canvas.set_peek(None)
+        self.layout_pet(keep_anchor=False)
+        end_pos=self.pos()
+        if animate:
+            slide_from=(self._expand_slide_start(self.dock_edge,end_pos,area=area) if was_hidden else start_prev)
+            self._animate_move(slide_from,end_pos,duration=220,curve=QEasingCurve.Type.OutCubic)
+
+    def expand_for_drag(self,global_pos):
+        self._dock_hide_timer.stop();self._dock_hover_timer.stop();self._stop_dock_motion()
+        self._dragging=True
+        if self._dock_hidden or self.canvas.peek_edge is not None:
+            self._dock_hidden=False;self.canvas.set_peek(None)
+            self.layout_pet(keep_anchor=False)
+        body=self.cat_body_rect()
+        self.on_dragged(QPointF(global_pos.x()-body.center().x(),global_pos.y()-body.center().y()))
+
+    def tuck_dock(self,*,animate=True):
+        if not self.dock_edge or not self.edge_dock_enabled:return False
+        area=self._dock_screen_area()
+        if not self._edge_is_outer(area,self.dock_edge):
+            self.undock(animate=animate);return False
+        self._dock_hide_timer.stop();self._dock_hover_timer.stop();self._stop_dock_motion()
+        if self._dock_hidden and self.canvas.peek_edge==self.dock_edge:
+            self.layout_pet(keep_anchor=False)
+            return True
+        if self.canvas.peek_edge is None:
+            self._capture_dock_axis(self.dock_edge,self.pos(),hidden=False)
+        if not animate:
+            self._enter_peek_pose(animate=False)
+            return True
+        self._tuck_pending=True
+        slide_end=self._tuck_slide_end(self.dock_edge,self.pos(),area=area)
+        self._animate_move(self.pos(),slide_end,duration=140,curve=QEasingCurve.Type.InQuad)
+        return True
+
+    def undock(self,*,animate=False):
+        self._dock_hide_timer.stop();self._dock_hover_timer.stop();self._stop_dock_motion()
+        edge=self.dock_edge;was_hidden=self._dock_hidden or self.canvas.peek_edge is not None
+        area=self._dock_screen_area() if edge else safe_available_geometry(self)
+        axis=self._dock_axis_pos
+        target=(self._dock_target_pos(edge,False,area=area,axis=axis) if edge else None)
+        self.dock_edge=None;self._dock_hidden=False;self._dock_axis_pos=None
+        self.canvas.set_peek(None);self.layout_pet(keep_anchor=False)
+        if target is None:
+            target=QPoint(max(area.left(),min(self.x(),max(area.left(),area.right()-self.width()+1))),
+                          max(area.top(),min(self.y(),max(area.top(),area.bottom()-self.height()+1))))
+        if animate and edge:
+            start=(self._expand_slide_start(edge,target,area=area) if was_hidden else self.pos())
+            self._animate_move(start,target,duration=220,curve=QEasingCurve.Type.OutCubic)
+        else:
+            self.move(target)
+        self.position_changed.emit()
+
+    def _should_stay_expanded(self):
+        return bool(self._dragging or self.bubble.isVisible() or self.bubble.hovering
+                    or self.underMouse() or (self.menu is not None and self.menu.isVisible())
+                    or (self._keep_expanded_check is not None and self._keep_expanded_check()))
+
+    def schedule_dock_hide(self,delay_ms=450):
+        if self.dock_edge and not self._dock_hidden and not self._dragging and self.edge_dock_enabled:
+            self._dock_hide_timer.start(delay_ms)
+
+    def _expand_from_hover(self):
+        if (self.dock_edge and self._dock_hidden and not self._dragging
+                and self._pointer_inside and time.monotonic()>=self._dock_just_tucked_until):
+            self.expand_dock(animate=True)
+
+    def _maybe_tuck_dock(self):
+        if not self.dock_edge or self._dock_hidden or not self.edge_dock_enabled:return
+        if self._should_stay_expanded():
+            if not self._dragging and not self.underMouse() and not self.bubble.isVisible():
+                self._dock_hide_timer.start(800)
+            return
+        self.tuck_dock(animate=True)
+
+    def saved_position_and_anchor(self):
+        if self.dock_edge and (self._dock_hidden or self._tuck_pending or self.canvas.peek_edge is not None):
+            w,_h,*_=self.layout_size(self.scale_percent)
+            pos=self._dock_target_pos(self.dock_edge,False)
+            return pos,QPointF(pos.x()+w/2,pos.y()+self._expanded_anchor_y)
+        return self.pos(),QPointF(self.x()+self.width()/2,self.y()+self._anchor_y)
+
+    def on_dragged(self,point):
+        self._stop_dock_motion();self._dock_hide_timer.stop();self._dock_hover_timer.stop()
+        self._dragging=True
+        if self._dock_hidden or self.canvas.peek_edge is not None:
+            self._dock_hidden=False;self.canvas.set_peek(None);self.layout_pet(keep_anchor=False)
+        if not self.edge_dock_enabled:
+            self.move_bounded(point);return
+        body=self.cat_body_rect()
+        probe=QPoint(int(round(point.x()+body.center().x())),int(round(point.y()+body.center().y())))
+        area=safe_available_geometry(self,probe)
+        px,py=int(point.x()),int(point.y())
+        min_x=int(round(area.left()-body.left())) if self._edge_is_outer(area,'left') else px
+        max_x=int(round(area.right()+1-body.right())) if self._edge_is_outer(area,'right') else px
+        min_y=int(round(area.top()-body.top())) if self._edge_is_outer(area,'top') else py
+        max_y=max(area.top(),area.bottom()-self.height()+1) if self._edge_is_outer(area,'bottom') else py
+        self.move(max(min_x,min(px,max(min_x,max_x))),
+                  max(min_y,min(py,max(min_y,max_y))))
 
     def finish_drag(self):
-        area=safe_available_geometry(self,self.geometry().center())
-        x,y=self.x(),self.y()
-        if abs(x-area.left())<24:x=area.left()
-        elif abs(x+self.width()-area.right()-1)<24:x=area.right()-self.width()+1
-        if abs(y-area.top())<24:y=area.top()
-        elif abs(y+self.height()-area.bottom()-1)<24:y=area.bottom()-self.height()+1
-        self.move(x,y);self.position_changed.emit()
+        self._dragging=False
+        body=self.cat_body_rect()
+        probe=QPoint(int(round(self.x()+body.center().x())),int(round(self.y()+body.center().y())))
+        area=safe_available_geometry(self,probe)
+        if self.edge_dock_enabled:
+            cat_left=self.x()+body.left();cat_right=self.x()+body.right();cat_top=self.y()+body.top()
+            candidates=[]
+            if self._edge_is_outer(area,'left') and cat_left-area.left()<=28:
+                candidates.append((cat_left-area.left(),0,'left'))
+            if self._edge_is_outer(area,'right') and (area.right()+1)-cat_right<=28:
+                candidates.append(((area.right()+1)-cat_right,0,'right'))
+            if self._edge_is_outer(area,'top') and cat_top-area.top()<=28:
+                candidates.append((cat_top-area.top(),1,'top'))
+            if candidates:
+                candidates.sort(key=lambda item:(item[1],item[0]))
+                if self.dock_to_edge(candidates[0][2],hide=True,animate=True):
+                    self._dock_just_tucked_until=time.monotonic()+0.65
+                    self.position_changed.emit();return
+        self.dock_edge=None;self._dock_hidden=False;self._dock_axis_pos=None
+        self.canvas.set_peek(None);self._sync_dock_chrome()
+        self.move_bounded(QPointF(self.pos()))
+        self.position_changed.emit()
 
     def move_bounded(self, point):
         area=safe_available_geometry(self,(point+QPointF(self.width()/2,self.height()/2)).toPoint())
@@ -962,19 +1348,58 @@ class PetWindow(QWidget):
 
     def ensure_on_screen(self):
         self.set_scale(self.scale_percent)
+        if self.dock_edge is not None and self.edge_dock_enabled:
+            area=self._dock_screen_area()
+            if self._edge_is_outer(area,self.dock_edge):
+                was_tucking=self._tuck_pending
+                self._stop_dock_motion()
+                if self._dock_hidden or was_tucking:
+                    self._enter_peek_pose(animate=False)
+                else:
+                    self.layout_pet(keep_anchor=False)
+                self.position_changed.emit()
+                return
+            self.undock(animate=False)
+            return
+        if self._dock_hidden or self.canvas.peek_edge is not None:
+            self._dock_hidden=False;self.canvas.set_peek(None);self.layout_pet(keep_anchor=False)
         self.move_bounded(QPointF(self.pos()))
         self.position_changed.emit()
 
     def reset_position(self):
+        self._stop_dock_motion();self._dock_hide_timer.stop();self._dock_hover_timer.stop()
+        self.dock_edge=None;self._dock_hidden=False;self._dock_axis_pos=None
+        self.canvas.set_peek(None);self.layout_pet(keep_anchor=False)
         area=safe_available_geometry(self)
         self.move_bounded(QPointF(area.right()-self.width()-28,area.bottom()-self.height()-12))
         self.position_changed.emit()
 
+    def enterEvent(self,event):
+        self._pointer_inside=True
+        self._dock_hide_timer.stop()
+        if (self.dock_edge and self._dock_hidden and not self._dragging
+                and time.monotonic()>=self._dock_just_tucked_until):
+            self._dock_hover_timer.start()
+        super().enterEvent(event)
+
+    def leaveEvent(self,event):
+        self._pointer_inside=False
+        self._dock_hover_timer.stop()
+        self._dock_just_tucked_until=0.0
+        if self.dock_edge and not self._dock_hidden and not self._dragging:
+            self._dock_hide_timer.start()
+        super().leaveEvent(event)
+
     def hideEvent(self,event):
+        self._stop_dock_motion();self._dock_hide_timer.stop();self._dock_hover_timer.stop()
+        self._dragging=False;self._pointer_inside=False
         self.dismiss_bubble();self._mood_timer.stop();self.clear_mood()
 
     def contextMenuEvent(self,event):
-        if self.menu:self.menu.exec(event.globalPos())
+        if self.menu:
+            self._dock_hide_timer.stop()
+            self.menu.exec(event.globalPos())
+            self.schedule_dock_hide()
 
 
 class ClockFace(QWidget):
@@ -1155,7 +1580,7 @@ class FocusPanel(QWidget):
         self.summary=QLabel();self.summary.setObjectName("warmPill");self.summary.setAlignment(Qt.AlignmentFlag.AlignCenter)
         sensing_layout.addWidget(self.summary)
         sensing=QHBoxLayout();sensing.setSpacing(8)
-        self.microphone=QPushButton('开启叹气检测');self.microphone.setCheckable(True)
+        self.microphone=QPushButton('开启声音检测');self.microphone.setCheckable(True)
         self.microphone.setCursor(Qt.CursorShape.PointingHandCursor)
         self.microphone.setToolTip('叹气检测只在本机处理麦克风声音；可随时关闭')
         self.microphone.clicked.connect(self.audio_requested)
@@ -1234,13 +1659,14 @@ class FocusPanel(QWidget):
         self.hide();event.ignore()
 
 
-class Companion:
+class Companion(CareDelivery):
     """Coordinates task state and feedback. Future perception modules can call feedback()."""
     def __init__(self, store: Store, tray_enabled=True,music_autostart=None):
         self.store=store;self.session=FocusSession();self._accounted=False
         self.history=store.history;self.history.recover_incomplete();self.history_panel=None
         from .summary_service import SummaryService
         self.summary_service=SummaryService(store)
+        self.session_card=None
         self.long_memory=LongTermMemory(store.path.parent);self.summary_service.memory=self.long_memory
         self.persona=PersonaProfile(store.path.parent,clock=lambda:self.history.clock())
         self.memory_panel=None
@@ -1293,6 +1719,12 @@ class Companion:
         self.state_estimator=MultimodalStateEstimator(VisionSettings.from_dict(self.store.get('vision',{})))
         self.companion_state=CompanionStateMachine();self.companion_mood=None
         self.memory=SupportMemory(store.path.parent)
+        self.init_delivery()
+        self.implicit_cues=ImplicitCueContext()
+        self.summary_service.cue_context=lambda target: (self.implicit_cues.prompt(self.session.clock())
+            if target==self.session.round_id else '')
+        for key in ('audio_sigh_enabled','audio_sneeze_cough_enabled','audio_laughter_enabled'):
+            setattr(self,key,store.get(key,True) is not False)
         self.vision_controller=None;self.camera_panel=None
         self.chat_panel=None
         self._last_chat_sent_at=None
@@ -1305,7 +1737,7 @@ class Companion:
         self.panel.companion_settings.clicked.connect(self.show_companion_settings)
         self.panel.audio_requested.connect(self.request_audio_sensing)
         self.panel.microphone.setChecked(self.audio_enabled)
-        self.panel.microphone.setText('关闭叹气检测' if self.audio_enabled else '开启叹气检测')
+        self.panel.microphone.setText('关闭声音检测' if self.audio_enabled else '开启声音检测')
         self.panel.snooze_care.clicked.connect(self.toggle_care_snooze)
         self.music_enabled=bool(store.get('music_enabled',True))
         self.music_controller=MusicController(self.pet)
@@ -1318,6 +1750,8 @@ class Companion:
         except (ValueError,TypeError):pass
         self.pet.set_topmost(bool(store.get("topmost",True)))
         self.pet.set_locked(bool(store.get('locked',False)))
+        self.pet.set_edge_dock_enabled(store.get('edge_dock',True) is not False)
+        self.pet._keep_expanded_check=self._pet_should_stay_expanded
         self.pet.set_bubbles_enabled(bool(store.get('bubbles',True)))
         try:
             minutes=max(1,min(120,int(store.get("minutes",25))))
@@ -1338,7 +1772,7 @@ class Companion:
         self.panel.review_requested.connect(self.refresh_review)
         self.pet.reminder_response.connect(self.respond_to_reminder)
         self.pet.touched.connect(self.touch)
-        self.pet.open_panel.connect(self.show_panel)
+        self.pet.open_panel.connect(self.open_focus_badge)
         self.panel.recover_pet_button.clicked.connect(self.recover_pet)
         self.pet.open_chat.connect(self.open_desk_chat)
         self.pet.open_quick_chat.connect(self.toggle_quick_chat)
@@ -1368,6 +1802,9 @@ class Companion:
                 self.pet.move_bounded(point.toPointF())
             else:self.pet.move(screen.right()-self.pet.width()-38,screen.bottom()-self.pet.height()-18)
         else:self.pet.move(screen.right()-self.pet.width()-38,screen.bottom()-self.pet.height()-18)
+        saved_dock=self.store.get('dock_edge')
+        if self.pet.edge_dock_enabled and saved_dock in {'left','right','top'}:
+            self.pet.dock_to_edge(saved_dock,hide=False,animate=False)
         self.timer=QTimer(self.pet);self.timer.timeout.connect(self.on_tick);self.timer.start(200)
         QApplication.instance().aboutToQuit.connect(self.summary_service.shutdown)
         QApplication.instance().aboutToQuit.connect(self.shutdown_audio)
@@ -1383,6 +1820,10 @@ class Companion:
 
     def save_coach_settings(self,*args):
         self.coach.configure(enabled=self.panel.care_enabled.isChecked(),interval_minutes=self.panel.care_interval.value())
+        if not self.panel.care_enabled.isChecked():
+            self.cancel_thoughts('disabled')
+            self.ambient_cue=None
+        else:self.cancel_thoughts('user_choice',{'break_due'})
         self.store.save(proactive=self.coach.as_dict())
 
     def show_companion_settings(self):
@@ -1393,6 +1834,13 @@ class Companion:
                 activity_allow=self.activity_allow,activity_distraction=self.activity_distraction,
                 learning_mode=self.learning_mode,audio_focus_only=self.audio_focus_only,
                 sigh_sensitivity=self.sigh_sensitivity,parent=self.panel)
+            self.connect_delivery(self.companion_settings)
+            self.companion_settings.directory_requested.connect(self.choose_summary_directory)
+            self.companion_settings.directory_reset.connect(lambda:self.set_summary_directory(''))
+            self.companion_settings.summary_path.setText(str(self.summary_service.output_dir))
+            for key, check in self.companion_settings.audio_cues.items():
+                check.setChecked(getattr(self,key))
+            self.companion_settings.cue_changed.connect(self.set_cue_enabled)
             self.companion_settings.mode_changed.connect(self.set_care_mode)
             self.companion_settings.audio_changed.connect(self.request_audio_sensing)
             self.companion_settings.audio_focus_only_changed.connect(self.set_audio_focus_only)
@@ -1430,25 +1878,42 @@ class Companion:
         self.companion_settings.personal_sigh_status.setText(self._personal_sigh_status_text())
         self.companion_settings.activity_status.setText(self.activity_status)
         self.companion_settings.refresh_memory()
+        self.refresh_privacy()
         self.companion_settings.show();self.companion_settings.raise_()
+
+    def choose_summary_directory(self):
+        path=QFileDialog.getExistingDirectory(self.companion_settings,'选择 Markdown 总结目录',
+                                               str(self.summary_service.output_dir))
+        if path:self.set_summary_directory(path)
+
+    def set_summary_directory(self,path):
+        self.store.save(summary_directory=str(path))
+        self.companion_settings.summary_path.setText(str(self.summary_service.output_dir))
 
     def set_care_mode(self,mode):
         if mode not in MODE_LABELS:return
         self.care_mode=mode;self.store.save(companion_mode=mode)
         self.coach.delivery_scale=2/3 if mode=='supportive' else 1.
+        self.cancel_thoughts('user_choice')
         self.sigh_evidence.reset();self.refresh()
 
     def toggle_care_snooze(self):
         self.reminder_gate.toggle_snooze()
+        self.cancel_thoughts('user_choice')
         if self.camera_panel is not None:
             self.camera_panel.policy.reset_evidence();self.camera_panel.update_reminder_controls()
         self.sigh_evidence.reset();self.ambient_cue=None;self.refresh()
 
     def set_audio_sensing(self,enabled):
         self.audio_enabled=enabled;self.store.save(audio_sensing=enabled)
+        if not enabled:
+            self.implicit_cues.events.clear()
+            self._positive_until=-float('inf')
+            self.cancel_thoughts('disabled', {'sigh','sneeze','cough'})
+            self.sigh_evidence.reset()
         self.panel.microphone.blockSignals(True)
         self.panel.microphone.setChecked(enabled)
-        self.panel.microphone.setText('关闭叹气检测' if enabled else '开启叹气检测')
+        self.panel.microphone.setText('关闭声音检测' if enabled else '开启声音检测')
         self.panel.microphone.blockSignals(False)
         if self.companion_settings is not None:
             self.companion_settings.audio.blockSignals(True)
@@ -1460,7 +1925,7 @@ class Companion:
     def request_audio_sensing(self,enabled):
         if enabled and not self.store.get('audio_consent_seen',False):
             answer=QMessageBox.question(self.panel,'开启本地麦克风',
-                '叹气检测使用本机麦克风，只在内存中分析声音，不保存录音。你可以随时关闭。现在开启吗？',
+                '在本机检测叹气、喷嚏、咳嗽和笑声，不保存录音。可在陪伴设置中分别关闭。现在开启吗？',
                 QMessageBox.StandardButton.Yes|QMessageBox.StandardButton.No)
             if answer!=QMessageBox.StandardButton.Yes:
                 self.panel.microphone.setChecked(False)
@@ -1475,6 +1940,20 @@ class Companion:
     def set_audio_focus_only(self,enabled):
         self.audio_focus_only=bool(enabled);self.store.save(audio_focus_only=self.audio_focus_only)
         self.sigh_evidence.reset();self.update_audio()
+
+    def set_cue_enabled(self,key,value):
+        if key not in {'audio_sigh_enabled','audio_sneeze_cough_enabled','audio_laughter_enabled'}:
+            return
+        setattr(self,key,bool(value))
+        self.store.save(**{key:bool(value)})
+        if not value:
+            kinds={'audio_sigh_enabled':('sigh',),'audio_sneeze_cough_enabled':('sneeze','cough'),
+                   'audio_laughter_enabled':('laughter','smile')}[key]
+            self.implicit_cues.discard(kinds)
+            if 'sigh' in kinds:self.sigh_evidence.reset()
+            if 'laughter' in kinds:self._positive_until=-float('inf')
+            self.cancel_thoughts('disabled', kinds)
+        if self.audio_sensing is not None:self.update_audio()
 
     def set_sigh_sensitivity(self,value):
         if value not in {'conservative','balanced','sensitive'}:return
@@ -1610,6 +2089,7 @@ class Companion:
 
     def set_activity_sensing(self,enabled):
         self.activity_enabled=bool(enabled);self.store.save(activity_sensing=self.activity_enabled)
+        self.cancel_thoughts('user_choice')
         self.activity_tracker.reset();self._last_activity_poll=-float('inf')
         if not self.activity_enabled:self.ambient_cue=None
         self.update_activity();self.refresh()
@@ -1630,7 +2110,7 @@ class Companion:
 
     def update_activity(self):
         s=self.session
-        studying=s.kind=='focus' and s.status==Status.RUNNING and s.remaining>0
+        studying=s.kind=='focus' and s.status==Status.RUNNING
         round_id=s.round_id if studying else None
         if round_id!=self._activity_round:
             self._activity_round=round_id;self.activity_tracker.reset();self._last_activity_poll=-float('inf')
@@ -1654,6 +2134,11 @@ class Companion:
 
     def receive_visual_cues(self,cues):
         self._latest_visual_cues=cues
+        now=self.session.clock()
+        if (cues and cues.valid_face and 0<=now-cues.timestamp<=2
+                and cues.smile_score>=.45 and cues.smile_seconds>=.4):
+            self._positive_until=now+12
+            self.implicit_cues.observe('smile',now)
         self.evaluate_multimodal_state()
 
     def evaluate_multimodal_state(self):
@@ -1674,6 +2159,7 @@ class Companion:
             visual=self._latest_visual_cues,
             activity=self.activity_tracker.latest if self.activity_enabled and self.activity_tracker.latest.timestamp>0 else None,
             sigh_recent=self.sigh_evidence.near(now),
+            smile_or_laugh_recent=now < self._positive_until,
             snoozed=self.reminder_gate.snoozed,
             confused_paused=self.reminder_gate.confused_paused,
             distracted_paused=self.reminder_gate.distracted_paused,
@@ -1682,10 +2168,15 @@ class Companion:
         )
         for behavior in estimate.behavior_events:
             self.receive_behavior(behavior)
-        self.ambient_cue=estimate.ambient_cue if self.panel.care_enabled.isChecked() else None
-        if estimate.feedback_event is not None:
-            delivered=self.route_care_event(estimate.feedback_event,'multimodal')
-            self.state_estimator.acknowledge_delivery(estimate.feedback_event,bool(delivered),now)
+        cue_kind='confused' if estimate.ambient_cue=='thinking_cue' else 'distracted'
+        self.ambient_cue=(estimate.ambient_cue if self.panel.care_enabled.isChecked()
+                          and self.delivery_overrides.get(cue_kind)!='off' and timing.available
+                          and not self.recent_chat() else None)
+        event=estimate.feedback_event or estimate.deferred_event
+        if event is not None:
+            delivered=self.route_care_event(event,'multimodal')
+            self.state_estimator.acknowledge_delivery(event,bool(delivered),now,
+                handled=self._handled_candidate is event)
             return delivered
         return None
 
@@ -1722,15 +2213,17 @@ class Companion:
         round_id=s.round_id if focus else 'idle' if studying else None
         if round_id!=self._audio_round:
             self._audio_round=round_id;self.sigh_evidence.reset()
+        enabled=self.audio_enabled and any((self.audio_sigh_enabled,self.audio_sneeze_cough_enabled,
+                                            self.audio_laughter_enabled))
         if self.audio_sensing is None:
-            if not self.audio_enabled:return
+            if not enabled:return
             from .audio_sensing import AudioSensing
             self.audio_sensing=AudioSensing(self.pet,personal_sigh=self.personal_sigh,microphone=self.microphone_name)
             if hasattr(self.audio_sensing,'set_sensitivity'):
                 self.audio_sensing.set_sensitivity(self.sigh_sensitivity)
             self.audio_sensing.candidate.connect(self.receive_sigh)
             self.audio_sensing.status_changed.connect(self.set_audio_status)
-        self.audio_sensing.update(enabled=self.audio_enabled,studying=studying,
+        self.audio_sensing.update(enabled=enabled,studying=studying,
             inhibited=(self._recording_personal_sigh or bool(self.speech and self.speech.busy)
                        or time.monotonic()<self._audio_resume_at))
 
@@ -1754,7 +2247,47 @@ class Companion:
             and (self.quick_chat.isActiveWindow() or (self.chat_panel is not None and self.chat_panel.client.busy))))
         return CareTiming(self.care_mode,presence,chatting or bool(self.speech and self.speech.busy))
 
+    def receive_nvv(self,candidate):
+        now=self.session.clock()
+        kind=candidate.kind
+        if (not self.audio_enabled or self._audio_closing or not candidate.acoustic_ok
+                or not 0 <= now-candidate.timestamp <= 2 or time.monotonic()<self._audio_resume_at
+                or not .48<=candidate.score<=1 or (candidate.playback_active and candidate.score<.82)
+                or self.care_timing().presence in {'away','unknown'}
+                or self.session.status!=Status.RUNNING or self.session.kind!='focus'):
+            return
+        vis=self._latest_visual_cues
+        smiling=bool(vis and vis.valid_face and abs(candidate.timestamp-vis.timestamp)<=2 and vis.smile_score>=.45)
+        if kind=='laughter':
+            if self.audio_laughter_enabled and smiling:
+                self.implicit_cues.observe(kind,now,playback=candidate.playback_active,smile=True)
+                self._positive_until=now+20
+                self.record_decision(kind,'audio',stage='cue')
+            return
+        if kind not in {'sneeze','cough'} or not self.audio_sneeze_cough_enabled:return
+        self._audio_score=candidate.score
+        if not self.implicit_cues.observe(kind,now):
+            self.record_decision(kind,'audio',stage='cue')
+            return
+        self.offer_water_or_tissue(kind,'audio',20)
+
+    def offer_water_or_tissue(self,kind,source,ttl):
+        decision,tier,scale=self.assess_support(kind)
+        if (decision.action=='silent' or self.reminder_gate.paused(kind) or self.reminder_gate.snoozed or not self.panel.care_enabled.isChecked()
+                or not self.pet.isVisible() or self.care_timing().presence in {'away','unknown'}):
+            return
+        candidate_id=uuid4().hex
+        self.ambient(kind,source,tier,scale,candidate_id=candidate_id,decision=decision)
+        if tier!='bubble' or self.care_mode=='quiet' or not self.pet.bubbles_enabled:return
+        text={'sneeze':'纸巾放在手边啦。方便时喝口温水吧。','cough':'先缓一缓，喝口温水润润嗓子吧。',
+              'hydrate':'趁这个空当，喝口水、看看远处吧。'}[kind]
+        self.defer_event(FeedbackEvent(kind,text,'care'),source,ttl=ttl,
+                         decision=decision,candidate_id=candidate_id)
+
     def receive_sigh(self,candidate):
+        if getattr(candidate,'kind','sigh')!='sigh':
+            return self.receive_nvv(candidate)
+        if not self.audio_sigh_enabled:return
         s=self.session;timing=self.care_timing()
         focus=s.kind=='focus' and s.status==Status.RUNNING and s.remaining>0
         camera_live=(self.vision_controller is not None and self.vision_controller.state=='running'
@@ -1779,52 +2312,41 @@ class Companion:
         if not camera_live and candidate.playback_active:return
         if candidate.playback_active and visual!='corroborated':return
         if not camera_live and candidate.score<.45:return
-        if self.sigh_evidence.observe(candidate.timestamp,s.clock(),self.care_mode,
-                                      corroborated=visual=='corroborated'):
+        self._audio_score=candidate.score
+        if 0<=s.clock()-candidate.timestamp<=2:
+            self.implicit_cues.observe('sigh',s.clock())
+        vis=self._latest_visual_cues
+        fatigue=bool(vis and 0<=s.clock()-vis.timestamp<=2 and
+                     (vis.yawn_count_120s or vis.eyes_closed_seconds>=1.2 or vis.perclos_30s>=.25))
+        # New sensor events need a second cue. Preserve legacy explicit SighCandidate behavior.
+        from .audio_sensing import AudioCueEvent
+        mode='balanced' if isinstance(candidate,AudioCueEvent) and candidate.source!='personal' else self.care_mode
+        if self.sigh_evidence.observe(candidate.timestamp,s.clock(),mode,
+                                      corroborated=visual=='corroborated' or fatigue):
             self.set_audio_status('本地音频感知中 · 最近一次叹气已记录')
             self.route_care_event(FeedbackEvent('sigh','想歇一下，还是聊聊刚才卡在哪里？','care'),'audio')
         self.refresh()
 
     def update_coach(self,notify=True):
         s=self.session
-        event=self.coach.update(focus_active=s.kind=='focus' and s.status==Status.RUNNING and s.remaining>0,
-            rest_active=s.kind=='break' and s.status==Status.RUNNING,
-            enabled=notify and self.panel.care_enabled.isChecked() and self.care_timing().available,
-            visible=self.pet.isVisible() and self.pet.bubbles_enabled,snoozed=self.reminder_gate.snoozed,
-            now=s.clock())
-        if event:self.present_reminder(event,'coach')
-        return event
+        now=s.clock()
+        self.coach.update(focus_active=s.kind=='focus' and s.status==Status.RUNNING and s.remaining>0,
+            rest_active=s.kind=='break' and s.status==Status.RUNNING, enabled=False, now=now)
+        if (not notify or not self.panel.care_enabled.isChecked() or not self.care_timing().available
+                or not self.pet.isVisible() or not self.pet.bubbles_enabled or self.reminder_gate.snoozed):
+            return None
+        if 'break_due' in self.thoughts.pending:return None
+        event=self.coach.pending_break(now)
+        return event if event and self.route_care_event(event,'coach') else None
 
     def route_vision_event(self,event):
         delivered=self.route_care_event(event,'vision')
-        if self.camera_panel is not None:self.camera_panel.reminder_result(event,bool(delivered))
+        if self.camera_panel is not None:
+            self.camera_panel.reminder_result(event,bool(delivered) or self._handled_candidate is event)
         return delivered
 
-    def route_care_event(self,event,source):
-        self.update_coach()
-        timing=self.care_timing()
-        if not timing.available or not self.panel.care_enabled.isChecked():return None
-        if (source in {'vision','audio'} and event.kind in {'care','sigh'}
-                and self.state_estimator.latest.confused_level>=2
-                and not self.reminder_gate.confused_paused):
-            upgraded=self.evaluate_multimodal_state()
-            if upgraded:return upgraded
-        preference=self.memory.preferences(self.learning_mode()).get(event.kind) if self.memory.enabled else None
-        if not timing.wants_automatic_support(event.kind,reduced=bool(preference and preference.reduce_interruptions)):
-            return None
-        chosen=self.coach.choose(event,now=self.session.clock(),
-            enabled=self.panel.care_enabled.isChecked(),visible=self.pet.isVisible() and self.pet.bubbles_enabled,
-            snoozed=self.reminder_gate.snoozed,review=self.review_care_candidate)
-        if chosen is None:return None
-        if chosen.kind=='break_due':
-            self.present_reminder(chosen,'coach');return None
-        if chosen.kind=='care' and self.sigh_evidence.near(self.session.clock()):
-            chosen=FeedbackEvent('care','如果这一步有些卡，可以先歇口气，也可以和我聊聊。','care',chosen.behavior_id)
-        if source in {'multimodal','activity'} and not self.pet.isVisible():
-            return None
-        return self.receive_vision_event(chosen) if source=='vision' else self.present_reminder(chosen,source)
 
-    def review_care_candidate(self,event):
+    def review_care_candidate(self,event,*,strategy=''):
         now=self.session.clock()
         last_chat_seconds=(max(0.,now-self._last_chat_sent_at)
             if self._last_chat_sent_at is not None and self._last_chat_session_id==self.session.round_id else None)
@@ -1835,11 +2357,12 @@ class Companion:
                     recent_user_text=turn['user_text']
                     break
         estimate=self.state_estimator.latest
-        context=CareContext(task=self.session.task,
+        context=CareContext(task=self.session.task,strategy=strategy,
             focus_active=self.session.kind=='focus' and self.session.status==Status.RUNNING,
             presence=self.care_timing().presence,
             confused_level=estimate.confused_level,distracted_level=estimate.distracted_level,
-            last_chat_seconds=last_chat_seconds,recent_user_text=recent_user_text)
+            last_chat_seconds=last_chat_seconds,recent_user_text=recent_user_text,
+            chat_protection_seconds=CHAT_PROTECTION_SECONDS)
         return self.care_reflection.review(event,context)
 
     def create_menu(self):
@@ -1860,6 +2383,8 @@ class Companion:
         self.top_action.triggered.connect(self.toggle_topmost)
         self.lock_action=more.addAction('锁定位置');self.lock_action.setCheckable(True)
         self.lock_action.triggered.connect(self.toggle_locked)
+        self.edge_dock_action=more.addAction('边缘半隐藏停靠');self.edge_dock_action.setCheckable(True)
+        self.edge_dock_action.triggered.connect(self.toggle_edge_dock)
         self.bubbles_action=more.addAction('显示气泡提示');self.bubbles_action.setCheckable(True)
         self.bubbles_action.triggered.connect(self.toggle_bubbles)
         self.size_menu=more.addMenu("桌宠大小")
@@ -1880,7 +2405,7 @@ class Companion:
         self.music_toggle.setEnabled(False)
         self.music_controller.busy_changed.connect(self.music_command_busy)
         music.addAction('重新检测 QQ 音乐',self.retry_music)
-        more.addAction('陪伴设置（叹气 / 窗口感知）',self.show_companion_settings)
+        more.addAction('陪伴设置（角色 / 隐私 / 提醒）',self.show_companion_settings)
         more.addAction('完整聊天面板',self.open_desk_chat)
         more.addAction('学习记录',self.show_history)
         more.addAction('长期记忆与说话风格',self.show_memory)
@@ -1901,6 +2426,7 @@ class Companion:
         self.pause_action.setEnabled(self.session.status in {Status.RUNNING,Status.PAUSED})
         self.top_action.setChecked(bool(self.pet.windowFlags() & Qt.WindowType.WindowStaysOnTopHint))
         self.lock_action.setChecked(self.pet.position_locked)
+        self.edge_dock_action.setChecked(self.pet.edge_dock_enabled)
         self.bubbles_action.setChecked(self.pet.bubbles_enabled)
         self.size_menu.setTitle(f"桌宠大小 · {self.pet.scale_percent}%")
         for value,action in self.scale_actions.items():action.setChecked(value==self.pet.scale_percent)
@@ -1939,6 +2465,12 @@ class Companion:
     def toggle_locked(self,locked):
         self.pet.set_locked(locked);self.store.save(locked=locked)
 
+    def toggle_edge_dock(self,enabled):
+        self.pet.set_edge_dock_enabled(enabled);self.store.save(edge_dock=bool(enabled),dock_edge=self.pet.dock_edge)
+
+    def _pet_should_stay_expanded(self):
+        return any(w is not None and w.isVisible() for w in (self.quick_chat,self.quick_todo,self.session_card))
+
     def toggle_bubbles(self,enabled):
         self.pet.set_bubbles_enabled(enabled);self.store.save(bubbles=enabled)
 
@@ -1974,6 +2506,16 @@ class Companion:
         self.pet.show()
         bring_to_current_desktop(self.pet)
         self.pet.ensure_on_screen();self.pet.raise_()
+        if self.pet.dock_edge and self.pet._dock_hidden:
+            self.pet.expand_dock(animate=True)
+            self.pet._dock_hide_timer.start()
+
+    def open_focus_badge(self):
+        if (self.ambient_cue and self.session.status==Status.RUNNING and self.session.kind=='focus'
+                and self.panel.care_enabled.isChecked() and not self.reminder_gate.snoozed):
+            self.cancel_thoughts('user_choice',{'confused','sigh','care','distracted'})
+            self.start_support('','hint' if self.ambient_cue=='thinking_cue' else 'refocus')
+        else:self.show_panel()
 
     def show_panel(self):
         self.panel.sections.setCurrentIndex(0)
@@ -2125,14 +2667,26 @@ class Companion:
         states={Status.IDLE:'未开始',Status.RUNNING:'进行中',Status.PAUSED:'已暂停',Status.COMPLETED:'已完成'}
         return {'session_id':s.round_id if active and s.kind=='focus' else None,
             'task':s.task if active else self.panel.task.text().strip(),
+            'implicit_cues':self.implicit_cues.prompt(s.clock()),
             'state':states[s.status],'kind':s.kind if active else 'focus',
             'planned_minutes':s.duration//60 if active else self.panel.duration.value(),
             'remaining_seconds':s.display_seconds if active else 0}
 
     def respond_offline_chat(self, text, purpose='chat'):
         from .local_chat import respond_offline
+        from .support_dialogue import pause_request, recent_questions
+        choice=pause_request(text) if purpose=='chat' else ''
+        if choice:
+            return self.apply_chat_pause(choice)
+        recent=()
+        if (self.chat_panel is not None and self._last_chat_sent_at is not None
+                and 0 <= self.session.clock() - self._last_chat_sent_at <= 600
+                and self._last_chat_session_id==self.session.round_id):
+            recent=recent_questions(self.chat_panel._turns, self.chat_context()['session_id'])
         return respond_offline(
             text,
+            recent=recent,
+            selected=self.chat_panel.active_support_method() if self.chat_panel else '',
             purpose=purpose,
             context=self.chat_context(),
             today_stats=self.store.today(),
@@ -2160,6 +2714,8 @@ class Companion:
             self.chat_panel.task_selected.connect(self.apply_chat_task)
             self.chat_panel.action_requested.connect(self.on_chat_action)
             self.chat_panel.sent.connect(self.note_chat_sent)
+            self.chat_panel.support_card.rated.connect(self.rate_support)
+            self.chat_panel.support_card.closed.connect(self.end_support)
             if self.memory_extractor is None:
                 self.memory_extractor=MemoryExtractor(self.store,self.persona,self.long_memory,parent=self.pet)
                 self.memory_extractor.learned.connect(self._on_auto_memory_learned)
@@ -2194,6 +2750,7 @@ class Companion:
         topmost=bool(self.pet.windowFlags() & Qt.WindowType.WindowStaysOnTopHint)
         self.quick_chat.sync_topmost(topmost)
         self.quick_chat.sync_from_panel()
+        if self.pet.dock_edge and self.pet._dock_hidden:self.pet.expand_dock(animate=False)
         self.quick_chat.position_near(self.pet)
         self.quick_chat.show();self.quick_chat.raise_();self.quick_chat.activateWindow()
         self.quick_chat.composer.setFocus()
@@ -2201,6 +2758,7 @@ class Companion:
     def toggle_quick_chat(self):
         if self.quick_chat is not None and self.quick_chat.isVisible():
             self.quick_chat.hide()
+            self.pet.schedule_dock_hide()
         else:
             self.show_quick_chat()
 
@@ -2215,6 +2773,7 @@ class Companion:
         topmost=bool(self.pet.windowFlags() & Qt.WindowType.WindowStaysOnTopHint)
         self.quick_todo.sync_topmost(topmost)
         self.quick_todo.refresh_data()
+        if self.pet.dock_edge and self.pet._dock_hidden:self.pet.expand_dock(animate=False)
         self.quick_todo.position_near(self.pet)
         self.quick_todo.show();self.quick_todo.raise_();self.quick_todo.activateWindow()
         self.quick_todo.input.setFocus()
@@ -2222,6 +2781,7 @@ class Companion:
     def toggle_quick_todo(self):
         if self.quick_todo is not None and self.quick_todo.isVisible():
             self.quick_todo.hide()
+            self.pet.schedule_dock_hide()
         else:
             self.show_quick_todo()
 
@@ -2235,7 +2795,9 @@ class Companion:
     def note_chat_sent(self):
         self._last_chat_sent_at=self.session.clock()
         self._last_chat_session_id=self.session.round_id
+        self.note_followup_chat(self._last_chat_sent_at,self._last_chat_session_id)
         self.companion_state.note_interaction(self._last_chat_sent_at)
+        self.cancel_thoughts('recent_chat',{'confused','care','sigh'})
 
     def on_chat_action(self,action):
         result=self.execute_chat_action(action)
@@ -2344,7 +2906,19 @@ class Companion:
 
     def on_vision_settings(self,settings):
         self.store.save(vision=settings)
-        self.state_estimator.settings=VisionSettings.from_dict(settings)
+        previous=self.state_estimator.settings
+        selected=VisionSettings.from_dict(settings)
+        if (previous.record_behaviors != selected.record_behaviors or
+                previous.learning_mode != selected.learning_mode):
+            for event in self.state_estimator.flush(self.session.clock(),self.session.wall_clock()):
+                self.receive_behavior(event)
+            self.cancel_thoughts('user_choice',{'phone','head_down','care','confused','distracted'})
+        disabled={kind for kind,flag in (('phone','phone_enabled'),('head_down','head_enabled'),
+                  ('care','care_enabled'),('confused','confused_enabled'),('distracted','distracted_enabled'))
+                  if not getattr(selected,flag)}
+        if disabled:
+            self.cancel_thoughts('disabled',disabled)
+        self.state_estimator.settings=selected
 
     def flush_vision_behaviors(self):
         self._behavior_target=self.session.round_id if self.session.kind=='focus' else None
@@ -2359,9 +2933,16 @@ class Companion:
             self._behavior_target=None
 
     def reset_vision_behaviors(self):
+        if self.chat_panel is not None:self.chat_panel.support_card.finish()
         if self.camera_panel is not None:
             self.camera_panel.reset_behaviors();self.camera_panel.policy.reset_evidence()
         self.state_estimator.reset()
+        self.cancel_thoughts('round_change')
+        self.show_timing_note('')
+        self._response_context.clear()
+        self.sigh_evidence.reset()
+        self._positive_until=-float('inf')
+        self._audio_score=0.
         self.activity_tracker.reset()
         self._last_activity_poll=-float('inf')
         self._latest_visual_cues=None
@@ -2385,31 +2966,38 @@ class Companion:
         if self.audio_enabled and not self.audio_focus_only:self.update_audio()
 
     def receive_camera_state(self,state,text):
+        if getattr(self.camera_panel, '_video_mode', False):
+            return
         if state in {'starting','previewing','running'}:
             self._presence='unknown'
             self._presence_text='正在确认在位状态' if state=='running' else text
         else:
             self._presence='unobserved'
+            self._latest_visual_cues=None
+            self.cancel_thoughts('disabled', {key for key,item in self.thoughts.pending.items()
+                                               if item.source in {'vision','multimodal'}})
             self._presence_text='摄像头无法判断' if state=='error' else '摄像头未观测'
         if self.audio_enabled and not self.audio_focus_only:self.update_audio()
 
     def send_sample(self,kind='phone'):
-        examples={'phone':FeedbackEvent('phone','这是一条手机提醒示例。\n试着告诉我：正在查资料、识别错了，或稍后提醒。','remind'),
-                  'care':FeedbackEvent('care','这是一条关怀提醒示例。\n辛苦啦，要不要放松一下眉头？','care'),
-                  'confused':FeedbackEvent('confused','这是一条困惑关怀示例（结合微表情、托腮或界面停顿）。\n要一起拆解问题，还是先自己思考？','care'),
-                  'distracted':FeedbackEvent('distracted','这是一条注意力提醒示例（结合窗口切换、侧头或疲惫线索）。\n是在查资料，还是先休息几分钟？','remind')}
+        examples={'phone':FeedbackEvent('phone','手机提醒示例\n在查资料吗？也可以一起回到目标。','remind'),
+                  'care':FeedbackEvent('care','关怀示例\n想先说说，还是一起拆出下一步？','care'),
+                  'confused':FeedbackEvent('confused','困惑关怀示例\n如果这一步有点卡，想试一个提示吗？','care'),
+                  'distracted':FeedbackEvent('distracted','注意力提醒示例\n是在查资料，还是需要找回刚才的思路？','remind')}
         if kind not in examples:return None
         self.show_pet()
         return self.present_reminder(examples[kind],'example')
 
-    def present_reminder(self,event,source):
+    def present_reminder(self,event,source,*,level="A3",waiting=0.,decision=None,candidate_id=''):
         linked=None
         if source in {'vision','audio','coach','multimodal','activity'} and self.session.kind=='focus' and self.session.status in {Status.RUNNING,Status.PAUSED}:
             self.checkpoint_round(force=True);linked=self.session.round_id
         event_id=self.history.add_reminder(event.kind,event.text,source,linked,
             behavior_id=getattr(event,'behavior_id',None),learning_mode=self.learning_mode())
         self.pet.bubble.action_buttons['rest_now'].setText(f"休息 {self.coach.as_dict()['rest_minutes']} 分钟")
-        self.pet.say(event.text,event.mood,20000,reminder=(event_id,event.kind) if event_id else None)
+        self.pet.say(event.text,event.mood,20000,reminder=(event_id,event.kind) if event_id else None,
+                     strategy=decision.strategy if decision else '')
+        self.track_feedback(event_id,event.kind,source,linked,level,waiting,decision,candidate_id)
         if source!='example' and self.read_care:self.speech_service().speak(event.text)
         if self.history_panel is not None and self.history_panel.isVisible():self.history_panel.refresh_data()
         if source=='example' and not self.pet.bubbles_enabled:
@@ -2433,14 +3021,20 @@ class Companion:
         if response!='false_positive' and not controls:return False
         if not self.history.respond(event_id,response):return False
         self.companion_state.note_interaction(self.session.clock())
-        if event['source']=='example':message='示例回应已记录。\n真实提醒设置保持不变。'
+        if event['source']=='example':
+            method={'talk':'listen','help':'hint','refocus':'refocus'}.get(response)
+            if method:self.start_support(event_id,method)
+            message='这次是示例。\n不会调整你的真实陪伴偏好。'
         else:
-            if self.memory.enabled and event.get('session_id'):
-                self.memory.record_feedback(event_id,event['session_id'],event['kind'],event.get('learning_mode') or 'unknown',
-                    response,observed_at=parse(event['created_at']))
-                if self.companion_settings is not None and self.companion_settings.isVisible():
-                    self.companion_settings.refresh_memory()
+            strategy=self.record_response(event,response)
             if controls:self.reminder_gate.apply(response,event['kind'])
+            if controls:self.cancel_thoughts('user_choice', None if response=='snooze' else
+                {key for key in self.thoughts.pending if self.reminder_gate.paused(key) or key==event['kind']})
+            if response=='downgrade_silent':
+                self.set_delivery(event['kind'],'ambient_only')
+                self.pet.dismiss_bubble()
+                self.ambient(event['kind'],event['source'])
+                return True
             if response=='rest_now':
                 previous_round=self.session.round_id
                 self.rest();message=f"先休息 {self.coach.as_dict()['rest_minutes']} 分钟。\n刚才的任务和剩余时间已经保留。"
@@ -2449,17 +3043,14 @@ class Companion:
             elif response in {'later','dismiss'}:
                 self.coach.defer(600 if response=='later' else 1800,now=self.session.clock())
                 message='好，十分钟后再问你。' if response=='later' else '好的，接下来半小时不再询问休息。'
-            elif response=='help':
-                self.show_chat();self.chat_panel.prepare_prompt('我正在学习“'+self.session.task+'”。我有一个地方没弄懂，请先问我具体卡在哪里，再帮助我分析。','chat')
-                message='学习对话已经打开。\n告诉我卡在哪里，我们一起拆解。'
-            elif response=='talk':
-                self.show_chat();self.chat_panel.prepare_prompt('我想聊聊刚才学习时的感受。请先听我说，问一个简短的问题，再根据我的回答决定是否给建议。','chat')
-                message='我在，愿意的话就说说刚才的感受。'
-            elif response=='thinking':message='好的，安心思考。\n同类关怀会暂时暂停。'
+            elif response in {'help','talk','refocus'}:
+                self.start_support(event_id,strategy)
+                message='我在听，你慢慢说。' if response=='talk' else '先试这一小步。\n需要时再发消息就好。'
+            elif response=='helpful':message='好，慢慢来。'
+            elif response=='thinking':message='好，你先自己想。\n本轮 10 分钟内不再追问难点。'
             elif response=='paper':message='明白，你在看书写题。\n这段低头会标记为学习用途。'
             elif response=='research':
-                kind_hint='分心提醒' if event['kind']=='distracted' else '手机提醒'
-                message=f'好呀，安心查资料。\n{kind_hint}暂停5分钟，关怀继续保留。'
+                message='好，安心查资料。\n手机和分心提醒暂停 5 分钟。'
             elif response=='snooze':message='好的，接下来10分钟\n我会暂停主动提醒。'
             elif controls:message='已记下这次误报。\n1分钟内不重复这类提醒。'
             else:message='已补记这次误报。\n谢谢你的反馈。'
@@ -2482,8 +3073,29 @@ class Companion:
 
     def save_position(self):
         if self._quitting:return
-        anchor=self.pet.foot_anchor()
-        self.store.save(position=[self.pet.x(),self.pet.y()],anchor=[anchor.x(),anchor.y()],scale=self.pet.scale_percent)
+        pos,anchor=self.pet.saved_position_and_anchor()
+        self.store.save(position=[pos.x(),pos.y()],anchor=[anchor.x(),anchor.y()],scale=self.pet.scale_percent,
+                        edge_dock=self.pet.edge_dock_enabled,dock_edge=self.pet.dock_edge)
+
+    def show_session_card(self,record):
+        from .history_ui import SessionCard
+        if self.session_card is not None:self.session_card.close()
+        card=SessionCard(self.summary_service,record,self.pet)
+        self.session_card=card
+        self.prepare_timing_review(card)
+        card.finished.connect(lambda _:self._card_closed(card))
+        card.adjustSize()
+        if self.pet.dock_edge and self.pet._dock_hidden:self.pet.expand_dock(animate=False)
+        area=safe_available_geometry(self.pet)
+        card.move(max(area.left(),min(area.right()-card.width(),self.pet.x())),
+                  max(area.top(),min(area.bottom()-card.height(),self.pet.y()-card.height())))
+        card.show()
+
+    def _card_closed(self,card):
+        if self.session_card is card:
+            self.session_card=None
+            self._timing_review=None
+        self.pet.schedule_dock_hide()
 
     def account(self,reason='stopped'):
         if not self._accounted and self.session.status!=Status.IDLE:
@@ -2491,8 +3103,13 @@ class Companion:
             if not self.checkpoint_round(force=True,status='completed' if self.session.status==Status.COMPLETED else reason):return
             self._accounted=True
             if self.session.kind=='focus':
-                self.summary_service.ensure_session(self.session.round_id)
+                record=self.summary_service.ensure_session(self.session.round_id)
                 self.summary_service.consolidate(self.session.round_id)
+                eligible=(self.session.status==Status.COMPLETED or (reason=='stopped' and self.session.elapsed>=120))
+                act=self.activity_now()
+                if (record and eligible and not self._quitting and self.pet.isVisible()
+                        and not (act and (act.in_meeting or act.actively_typing))):
+                    self.show_session_card(record)
                 for day in {local_day(self.session.started_at),local_day(self.session.wall_clock())}:
                     self.summary_service.refresh_daily(day)
 
@@ -2501,17 +3118,22 @@ class Companion:
             self.resume_focus();return
         self.update_coach(notify=False)
         self.account('replaced')
+        if self.session_card is not None:self.session_card.close()
         self.reset_vision_behaviors()
         minutes=self.coach.as_dict()['rest_minutes'] if kind=="break" else self.panel.duration.value()
         self.session.start(minutes,'休息一下' if kind=='break' else self.panel.task.text(),kind)
         self._accounted=False
         self._history_saved_elapsed=0.;self._last_checkpoint=-float('inf')
         self.reminder_gate.reset_round();self.checkpoint_round(force=True)
+        if kind=='focus':
+            self.history.set_session_mode(self.session.round_id,self.learning_mode())
+            if self.activity_enabled:self.update_activity()
         self.store.save(minutes=self.panel.duration.value(),task=self.panel.task.text())
         recalled=self.long_memory.recall_for_task(self.session.task) if kind=='focus' else []
         opening='开始啦。\n你专心，我陪你。'
         if recalled:opening+='\n上次这块还留着：'+recalled[0]['content'][:40]+'，这轮要顺便解决吗？'
-        self.feedback(f"先放松一下，{minutes}分钟后我叫你。" if kind=="break" else opening, "rest" if kind=="break" else "encourage")
+        if not (self.activity_now() and self.activity_now().in_meeting):
+            self.feedback(f"先放松一下，{minutes}分钟后我叫你。" if kind=="break" else opening, "rest" if kind=="break" else "encourage")
         self.update_coach(notify=False)
         self.refresh()
 
@@ -2542,9 +3164,12 @@ class Companion:
         if self.session.kind=='break' and self._suspended_focus is not None:
             self.account();self.resume_focus(resume=False)
             self.feedback('休息已结束，原任务保持暂停。\n准备好后点击“继续学习”。','care');return
+        act=self.activity_now()
         self.account();self.session.reset();self.reminder_gate.reset_round()
         self.reset_vision_behaviors();self.update_coach(notify=False)
-        self.feedback("这一段辛苦啦。\n想继续时，再来找我。","care");self.refresh()
+        if self.session_card is None and not (act and (act.in_meeting or act.actively_typing)):
+            self.feedback("这一段辛苦啦。\n想继续时，再来找我。","care")
+        self.refresh()
 
     def rest(self):
         self.update_coach(notify=False)
@@ -2575,6 +3200,7 @@ class Companion:
         self.refresh();return True
 
     def completed(self):
+        if self.session.kind=='focus':self.drain_thoughts(round_end=True)
         self.account()
         self.reset_vision_behaviors()
         if self.session.kind=="break":
@@ -2584,20 +3210,23 @@ class Companion:
                     self.memory.record_outcome(self._memory_rest[1],'rested',expected_response='rest_now')
             self._memory_rest=None
             self.feedback("休息结束啦。\n准备好继续刚才的任务吗？" if self._suspended_focus else "休息结束啦。\n准备好开始下一轮了吗？","remind",notify=True)
-        else:self.feedback("这一轮完成啦，辛苦了！\n伸个懒腰，休息一下吧。","remind",notify=True)
+        elif self.session_card is None and not self.activity_enabled:
+            self.feedback('这一轮完成啦，辛苦了！','remind',notify=True)
         self.refresh()
 
     def scan_schedule(self):
         now_clock=self.session.clock()
         if now_clock-self._last_schedule_scan<10:return
         self._last_schedule_scan=now_clock
-        if not self.schedule_reminders_enabled:return
+        act=self.activity_now()
+        if not self.schedule_reminders_enabled or (act and (act.in_meeting or act.actively_typing or act.deep_thinking)):return
         if self._schedule_bubble_id is not None and self.pet.bubble.isVisible() and self.pet.bubble.reminder_kind=='schedule_due':
             return
         due=self.schedule.due_reminders(now=self.history.clock())
         if not due:return
         item=due[0];now=self.history.clock()
         if not self.schedule.mark_reminded(item['id'],now):return
+        self.record_decision('schedule_due','schedule','A3')
         self._schedule_bubble_id=item['id']
         target=item['start_at'] or item['due_at']
         label='日程提醒' if item['kind']=='event' else '待办提醒'
@@ -2634,13 +3263,16 @@ class Companion:
         return True
 
     def on_tick(self):
+        self.update_activity()
+        self.check_feedback()
         self.update_coach()
         self.scan_schedule()
         if self.session.tick() or (self.session.status==Status.COMPLETED and not self._accounted):
             self.completed()
         self.update_audio()
-        self.update_activity()
+        self.update_water()
         self.evaluate_multimodal_state()
+        if self.session.status==Status.RUNNING and self.session.kind=='focus':self.drain_thoughts()
         self.checkpoint_round()
         self.refresh()
 
@@ -2660,7 +3292,11 @@ class Companion:
             interval_seconds=self.coach.as_dict()['interval_minutes']*60,
             confused_level=estimate.confused_level,distracted_level=estimate.distracted_level)
         mood=self.companion_mood
-        if mood.action and not self.pet.bubble.isVisible() and self.care_mode!='quiet' and not self.pet.canvas._action_until:
+        if (mood.action and self.panel.care_enabled.isChecked() and not self.reminder_gate.snoozed
+                and self.current_moment() not in {'flow','meeting','thinking','occupied','reference','unknown'}
+                and not self.pet.bubble.isVisible() and self.care_mode!='quiet' and not self.pet.canvas._action_until
+                and not (mood.phase=='drifting' and (self.reminder_gate.distracted_paused
+                         or self.delivery_overrides.get('distracted')=='off'))):
             self.pet.canvas.set_action(mood.action)
         editable=not active and self._suspended_focus is None
         p.task.setEnabled(editable);p.duration.setEnabled(editable)
@@ -2685,8 +3321,9 @@ class Companion:
             task='休息后继续：'+self._suspended_focus.task if self._suspended_focus else s.task
         p.clock.caption=caption;p.clock.update();p.start.setText(button)
         p.active_task.setText(task);self.pet.badge.setText(badge)
-        cue_tip={'thinking_cue':'留意到你可能正在思考难点；需要时双击打开面板或点开对话拆解。',
-                 'attention_cue':'留意到注意力似乎有些波动；一起回到当前小目标吧。'}.get(self.ambient_cue,'打开学习面板')
+        cue_tip={'thinking_cue':'点击获取一步本机提示，双击猫咪打开学习面板。',
+                 'attention_cue':'点击找回当前目标，双击猫咪打开学习面板。'}.get(self.ambient_cue,'打开学习面板')
+        self.pet.badge.setAccessibleName(cue_tip)
         self.pet.badge.setToolTip(cue_tip+'\n学习阶段：'+mood.label+' · '+mood.tone)
         self.pet.base_mood="rest" if s.kind=="break" and active else "idle"
         self.pet.canvas.set_base_mood(self.pet.base_mood)
@@ -2719,8 +3356,10 @@ class Companion:
         self.shutdown_music()
         self.summary_service.shutdown()
         for timer in (self.pet.canvas._animation, self.pet.canvas._click_timer,
-                      self.pet._bubble_timer, self.pet._mood_timer, self.pet._screen_timer):
+                      self.pet._bubble_timer, self.pet._mood_timer, self.pet._screen_timer,
+                      self.pet._dock_hide_timer, self.pet._dock_hover_timer):
             timer.stop()
+        self.pet._stop_dock_motion()
         for widget in (self.companion_settings, self.history_panel, self.panel, self.pet):
             if widget is not None:widget.hide()
         QApplication.quit()

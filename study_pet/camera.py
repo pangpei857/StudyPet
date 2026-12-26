@@ -7,7 +7,6 @@ import time
 
 from PySide6.QtCore import QObject, QTimer, Signal
 
-from .vision_profiles import DEFAULT_VISION_PROFILE, VISION_PROFILES
 from .vision_worker import capture_loop, enumerate_devices
 
 
@@ -31,7 +30,6 @@ class VisionController(QObject):
         self._video_mode=False;self._scan_received=False
         self._last_observation=None;self._ready_at=None
         self._first_frame=None;self._analysis_message=None;self._pending_sources=deque()
-        self._model_profile = DEFAULT_VISION_PROFILE
         self._user_stop=False
         self.timer=QTimer(self);self.timer.timeout.connect(self.poll)
 
@@ -52,11 +50,8 @@ class VisionController(QObject):
         self.scan_started=time.monotonic();self.timer.start(50)
         self._scan_received=False
 
-    def start(self,source,backend=700,*,alternatives=(),model_profile=DEFAULT_VISION_PROFILE):
+    def start(self,source,backend=700,*,alternatives=()):
         if self.process is not None:return False
-        if model_profile not in VISION_PROFILES:
-            raise ValueError(f'Unknown vision profile: {model_profile}')
-        self._model_profile = model_profile
         self._video_mode=isinstance(source,str)
         self._pending_sources=deque([(source,backend,backend==1400)])
         if not self._video_mode:
@@ -75,7 +70,7 @@ class VisionController(QObject):
         self._first_frame=None;self._analysis_message=None;self._user_stop=False
         self.process=self.context.Process(target=capture_loop,
             args=(self.queue,self.stop_event,source,backend,self.preview_queue),
-            kwargs={'native_format':native_format, 'model_profile':self._model_profile, 'relock':self.relock_event},daemon=True)
+            kwargs={'native_format':native_format, 'relock':self.relock_event},daemon=True)
         if self._video_mode:message='正在打开本地视频…'
         elif native_format and backend!=1400:message='正在用摄像头默认格式重试…'
         elif native_format and self.state=='starting':message='正在尝试兼容采集方式…'
@@ -174,7 +169,8 @@ class VisionController(QObject):
                     message=('读取视频首帧超时，请另选一个视频。' if self._video_mode else
                              '摄像头未返回首帧。请关闭占用摄像头的应用，重新插拔 USB 设备，再点“开启摄像头”。')
                     self._fail_attempt(message,now,retry=not self._video_mode,force=True)
-                elif self._last_frame is not None and now-self._last_frame>12:
+                elif self._last_frame is not None and now-self._last_frame>12 and not (
+                        self._video_mode and self.state=='previewing'):
                     self._fail_attempt('摄像头画面已中断。请检查连接后重新开启。',now,force=True)
                 elif self.state=='previewing' and now-self._first_frame>self.ANALYSIS_START_TIMEOUT:
                     self._fail_attempt('已收到摄像头画面，但识别模型启动超时。请重新开启。',now,force=True)

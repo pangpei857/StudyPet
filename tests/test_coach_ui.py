@@ -11,7 +11,7 @@ from PySide6.QtWidgets import QApplication
 
 from study_pet.focus import Status
 from study_pet.history import LOCAL_ZONE, stamp
-from study_pet.perception import Box, FeedbackEvent, Observation
+from study_pet.perception import Box, FaceFeatures, FeedbackEvent, Observation, PhoneAttention
 from study_pet.storage import Store
 from study_pet.ui import Companion, STYLE
 
@@ -74,15 +74,17 @@ class CoachUiTests(unittest.TestCase):
         return camera
 
     def feed_phone(self, camera, seconds, positive=True):
+        face, phone = Box(.2, .1, .4, .3), Box(.4, .4, .6, .8)
         for _ in range(seconds * 4):
             self.now += .25
             self.wall += timedelta(seconds=.25)
             self.c.on_tick()
             camera.on_observation(Observation(
                 self.now,
-                phones=(Box(.4, .4, .6, .8),) if positive else (),
+                phones=(phone,) if positive else (),
                 hands=(tuple((.5, .6) for _ in range(8)),) if positive else (),
-                faces=(Box(.2, .1, .4, .3),),
+                faces=(face,), face_features=(FaceFeatures(face),),
+                phone_attention=PhoneAttention(self.now,None,True,'looking',phone) if positive else None,
             ))
 
     def phone_reminders(self):

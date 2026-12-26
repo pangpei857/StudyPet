@@ -20,7 +20,6 @@ from study_pet.chat_core import (
 from study_pet.chat_fixture import ANSWER, local_model
 from study_pet.chat_network import ChatClient, LocalModelProbe
 from study_pet.history import LOCAL_ZONE
-from study_pet.local_chat import respond_offline
 from study_pet.schedule import display as schedule_display
 from study_pet.storage import Store
 from study_pet.ui import STYLE, Companion

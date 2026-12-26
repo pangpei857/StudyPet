@@ -11,13 +11,15 @@ from PySide6.QtWidgets import (QAbstractItemView,QCheckBox,QComboBox,QFormLayout
     QTableWidgetItem,QTabWidget,QTextBrowser,QVBoxLayout,QWidget,QHeaderView)
 
 from .chat_core import (CHAT_TOOLS,ChatConfig,MAX_INPUT,PROVIDER_PRESETS,build_messages,detect_provider_preset,
-    endpoint_label,is_local_endpoint,parse_plan,plan_text,parse_actions,action_label,explicit_reminder_request)
+    endpoint_label,is_local_endpoint,redact_context,parse_plan,plan_text,parse_actions,action_label,explicit_reminder_request)
 from .history import LOCAL_ZONE
 from .chat_network import ChatClient,LocalModelProbe
 from .chat_store import ChatStore
 from .secrets import KeyVault
 from .camera_ui import TimeSpinBox
 from .speech import LocalSpeech
+from .support_dialogue import draft, pause_request, requested_method
+from .support_ui import SupportCard
 
 
 class ChatComposer(QPlainTextEdit):
@@ -166,10 +168,20 @@ class ChatPanel(QWidget):
             ('给我一个提示','我在当前学习任务上卡住了，请先给我一个思路提示。','chat'),
             ('我有点累了','我有点学不下去了，请结合当前任务帮我找到一个更轻松的下一步。','chat')]:
             button=QPushButton(title);button.setObjectName('chip');button.setCursor(Qt.CursorShape.PointingHandCursor)
-            button.clicked.connect(lambda checked=False,t=prompt,p=purpose:self.prepare_prompt(t,p))
+            if title=='给我一个提示':
+                button.clicked.connect(lambda:self.open_support('hint'))
+            else:
+                button.clicked.connect(lambda checked=False,t=prompt,p=purpose:self.prepare_prompt(t,p))
             quick.addWidget(button);self.quick_buttons.append(button)
         quick.addStretch()
         main.addLayout(quick)
+        self._support_draft=''
+        self._listening_since=None
+        self.support_card=SupportCard()
+        self.support_card.changed.connect(self.prepare_support_draft)
+        self.support_card.closed.connect(self.finish_support)
+        self.sent.connect(self.finish_support_turn)
+        main.addWidget(self.support_card)
         self.composer=ChatComposer('聊两句，或说“明天下午三点提醒我开组会”。Enter 发送，Shift+Enter 换行。')
         self.composer.setMinimumHeight(74);self.composer.setMaximumHeight(112);self.composer.textChanged.connect(self._on_composer_changed)
         self.composer.send_requested.connect(self.send)
@@ -223,7 +235,7 @@ class ChatPanel(QWidget):
         scroll=QScrollArea();scroll.setWidgetResizable(True);scroll.setFrameShape(QScrollArea.Shape.NoFrame)
         page=QWidget();page.setObjectName('panel');layout=QVBoxLayout(page);layout.setContentsMargins(8,12,8,12);layout.setSpacing(14)
         card=QFrame();card.setObjectName('card');card_layout=QVBoxLayout(card);card_layout.setContentsMargins(20,18,20,18);card_layout.setSpacing(12)
-        info=QLabel('支持任意 OpenAI 兼容云端 API（DeepSeek / 硅基流动 / 智谱等），也可免 API Key 一键接入本机 Ollama / LM Studio 离线大模型；不配置模型时仍可使用轻量离线陪伴与快捷指令。')
+        info=QLabel('可在陪伴设置切换纯规则、本地 Ollama 或云端模型。保存本页配置会启用所选模型。云端接收你本次输入和勾选的学习摘要，不发送历史问答原文。')
         info.setObjectName('muted');info.setWordWrap(True);card_layout.addWidget(info)
         self.config_fields=QWidget();form=QFormLayout(self.config_fields);form.setContentsMargins(0,4,0,4);form.setSpacing(12)
         self.provider_combo=QComboBox();self.provider_combo.setMinimumHeight(36)
@@ -306,6 +318,8 @@ class ChatPanel(QWidget):
 
     def save_context_choice(self,checked):
         self.config.include_context=checked;self.store.save(chat=self.config.as_dict());self.update_context_label()
+        if self.support_card.method and self._support_draft:
+            self.prepare_support_draft(self.support_card.method)
 
     def update_context_label(self):
         context=self.context() if self.context_check.isChecked() else {}
@@ -318,7 +332,7 @@ class ChatPanel(QWidget):
         if self.memory_check.isChecked() and self._memory_preview:selected.append('陪伴偏好')
         if self.long_memory_check.isChecked() and self._long_memory_preview:selected.append('长期记忆')
         self.context_toggle.setText('发送选项 · '+('、'.join(selected) if selected else '查看上下文')+
-                                    (' ▾' if self.context_toggle.isChecked() else ' ▸'))
+                                    ('  收起' if self.context_toggle.isChecked() else '  展开'))
 
     def read_long_memory(self):
         context=self.context();query=self.composer.toPlainText().strip();task=str(context.get('task') or '')
@@ -472,10 +486,13 @@ class ChatPanel(QWidget):
         return present
 
     def has_model_ready(self):
+        if self.store.get('model_privacy')=='rules':return False
         return is_local_endpoint(self.config.base_url) or self.has_api_key()
 
     def _update_model_badge(self):
-        if is_local_endpoint(self.config.base_url):
+        if self.store.get('model_privacy')=='rules':
+            self.model_badge.setText('纯规则 · 离线陪伴')
+        elif is_local_endpoint(self.config.base_url):
             self.model_badge.setText('本地离线模型 · '+self.config.model)
         elif self.has_api_key():
             self.model_badge.setText(endpoint_label(self.config.base_url)+' · '+self.config.model)
@@ -503,7 +520,7 @@ class ChatPanel(QWidget):
             config.validate()
             if self.key_edit.text().strip():self.vault.save(self.key_edit.text(),config.base_url)
             self.config=config;self._has_key_cache=None
-            self.store.save(chat=config.as_dict());self.key_edit.clear();self.show_key.setChecked(False)
+            self.store.save(chat=config.as_dict(),model_privacy='ollama' if is_local_endpoint(config.base_url) else 'deepseek');self.key_edit.clear();self.show_key.setChecked(False)
             self._sync_provider_combo(config.base_url)
             self.update_config_status()
             self.status.setText('模型配置已保存。');self.state_changed.emit();return True
@@ -535,6 +552,8 @@ class ChatPanel(QWidget):
         if item and not self.client.busy:self.load_conversation(item.data(Qt.ItemDataRole.UserRole))
 
     def load_conversation(self,identifier):
+        self._listening_since=None
+        self.support_card.finish()
         self.memory_check.setChecked(False)
         self.long_memory_check.setChecked(False)
         self._memory_user_override=False
@@ -546,6 +565,8 @@ class ChatPanel(QWidget):
 
     def new_conversation(self):
         if self.client.busy or self._speech_action=='capture':return
+        self._listening_since=None
+        self.support_card.finish()
         self.conversation_reset.emit()
         self.memory_check.setChecked(False)
         self.long_memory_check.setChecked(False)
@@ -553,6 +574,50 @@ class ChatPanel(QWidget):
         self._support_memory_user_override=False
         self.conversation_id=None;self._turns=[];self._turn_id=None;self.composer.clear();self.load_plan(None,None)
         self.refresh_conversations();self.render();self.status.setText('新对话准备好了。')
+
+    def open_support(self,method,event_id=''):
+        self.support_card.finish()
+        self.tabs.setCurrentIndex(0)
+        for button in self.quick_buttons:button.hide()
+        self.support_card.start(method,str(self.context().get('task') or ''),event_id)
+        self.render()
+        self.composer.setFocus()
+
+    def active_support_method(self):
+        if self.support_card.method:
+            return self.support_card.method
+        if self._listening_since:
+            when,round_id=self._listening_since
+            if round_id==self.context().get('session_id') and 0<=(self.clock()-when).total_seconds()<=600:
+                return 'listen'
+        return ''
+
+    def finish_support_turn(self):
+        turn=self._turns[-1] if self._turns else {}
+        method=requested_method(turn.get('user_text',''),self.active_support_method())
+        if turn.get('purpose')=='chat' and method=='listen':
+            self._listening_since=(self.clock(),turn.get('session_id'))
+        else:self._listening_since=None
+        self.support_card.finish()
+
+    def prepare_support_draft(self,method):
+        # Never overwrite a draft the learner typed or edited.
+        current=self.composer.toPlainText()
+        if (self.client.busy or self._speech_action=='capture' or
+                (current and current!=self._support_draft)):
+            self._support_draft=''
+            return
+        self._support_draft=draft(method,self.support_card.task if self.context_check.isChecked() else '')
+        self.purpose.setCurrentIndex(0)
+        self.composer.setPlainText(self._support_draft)
+        self.composer.moveCursor(QTextCursor.MoveOperation.End)
+
+    def finish_support(self):
+        if self._support_draft and self.composer.toPlainText()==self._support_draft:
+            self.composer.clear()
+        self._support_draft=''
+        for button in self.quick_buttons:button.show()
+        self.render()
 
     def prepare_prompt(self,text,purpose):
         if self.client.busy or self._speech_action=='capture':return
@@ -567,11 +632,18 @@ class ChatPanel(QWidget):
         if self.client.busy or self._speech_action=='capture':return False
         text=str(raw_text).strip();purpose=purpose or 'chat'
         if not text:return False
+        if purpose=='chat' and self.local_responder and pause_request(text):
+            return self.run_local_responder(text,clear_composer=not from_quick)
         if purpose=='chat' and self.local_command and not (self.tool_executor and self.has_model_ready()):
             from .desk_commands import desk_command
             action=desk_command(text,self.clock())
             if action:
                 return self.run_local_command(text,action,clear_composer=not from_quick)
+        if self.store.get('model_privacy')=='rules':
+            if self.local_responder is not None:
+                return self.run_local_responder(text,purpose=purpose,clear_composer=not from_quick)
+            self.status.setText('纯规则模式不调用语言模型。')
+            return False
         try:
             self.config.validate();key=self.vault.load(self.config.base_url)
             if not key and not is_local_endpoint(self.config.base_url):
@@ -605,8 +677,20 @@ class ChatPanel(QWidget):
             sched_ctx=sched_ctx.strip() if isinstance(sched_ctx,str) else ''
             persona_ctx=self.persona_context() if purpose=='chat' else ''
             persona_ctx=persona_ctx.strip() if isinstance(persona_ctx,str) else ''
-            messages=build_messages(self._turns,text,local_context if include_ctx else None,purpose,
+            local=is_local_endpoint(self.config.base_url)
+            if not local:
+                # Cloud chat receives this explicit prompt and coarse context only.
+                # No history replay, tool results, schedules or personal profile.
+                local_context['task']=redact_context(local_context.get('task',''))[:120]
+                local_context.pop('implicit_cues',None)
+                if from_quick:
+                    # Quick chat has no preference preview or per-message override.
+                    support_memory=''
+                sched_ctx=long_memory=persona_ctx=''
+                use_tools=False
+            messages=build_messages(self._turns if local else [],text,local_context if include_ctx else None,purpose,
                 support_memory=support_memory or None,long_memory=long_memory or None,
+                support_method=self.active_support_method() if local else self.support_card.method,
                 schedule_context=sched_ctx or None,persona_prompt=persona_ctx or None,
                 current_time=self.clock(),use_tools=use_tools)
         except ValueError as error:self.status.setText(str(error));self.state_changed.emit();return False
@@ -867,6 +951,9 @@ class ChatPanel(QWidget):
         pad='9' if compact else '12'
         font_sz='13px' if compact else '13.5px'
         for turn in self._turns:
+            if not turn['user_text'] and not turn['answer'] and turn['id']!=self._turn_id:
+                pieces.append('<p>本轮问答仅保留时间与完成状态，未保存对话原文。</p>')
+                continue
             answer=self._answer if turn['id']==self._turn_id else turn['answer'];state='pending' if turn['id']==self._turn_id else turn['status']
             if turn['purpose']=='plan':
                 if state=='complete':
@@ -890,6 +977,10 @@ class ChatPanel(QWidget):
                     f'<div>{escaped}</div></td></tr></table>'
                 )
         if not pieces:
+            if not compact and self.support_card.method:
+                return ('<p style="color:#5B4117;font-size:15px;font-weight:700;">按自己的节奏来</p>'
+                        '<p style="color:#5E5C54;font-size:13px;">可以直接试试下面这一步。收起提示后，自己写的草稿会保留。</p>'
+                        '<p style="color:#5E5C54;font-size:13px;">想接着聊，就在输入框里补充具体情况。点发送后才会开始对话。</p>')
             if compact:
                 return (
                     '<div style="padding:12px 10px;">'

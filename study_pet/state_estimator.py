@@ -26,6 +26,9 @@ class StateEstimate:
     ambient_cue: str | None = None  # 'thinking_cue' | 'attention_cue' | None
     feedback_event: FeedbackEvent | None = None
     behavior_events: tuple[dict, ...] = ()
+    deferred_event: FeedbackEvent | None = None
+    distraction_kind: str = 'general'
+    confusion_dimensions: int = 0
 
 
 class MultimodalStateEstimator:
@@ -74,7 +77,15 @@ class MultimodalStateEstimator:
     def _close_segment(self, kind: str):
         seg = self._segments.pop(kind, None)
         if seg is not None:
+            self._announced.discard(seg['id'])
             self._emit_segment(seg, closed=True)
+
+    def active_episode(self, kind, now):
+        """Ephemeral identity for revalidation, even if saving behaviors is off."""
+        seg = self._segments.get(kind)
+        if seg and seg['confirmed'] and seg['active'] and 0 <= now - seg['last_positive'] <= 2:
+            return seg['id']
+        return None
 
     def _track_segment(self, kind: str, active: bool, now: float, dt: float, evidence: dict):
         seg = self._segments.get(kind)
@@ -125,9 +136,14 @@ class MultimodalStateEstimator:
         kind_rem = max(0.0, cooldown - (now - self._last_emitted_at.get(kind, -math.inf)))
         return max(global_rem, kind_rem)
 
-    def acknowledge_delivery(self, event: FeedbackEvent, delivered: bool, now: float):
-        """Allow retry after a short backoff if central coach deferred delivery."""
+    def acknowledge_delivery(self, event: FeedbackEvent, delivered: bool, now: float, *, handled=False):
+        """Only visible bubbles consume the global interruption cooldown."""
         if delivered:
+            self._last_emitted_at[event.kind] = now
+            return
+        if handled:
+            # Keep this episode marked to prevent retries, but let other kinds compete.
+            self._last_emitted_at.pop(event.kind, None)
             return
         if event.behavior_id:
             self._announced.discard(event.behavior_id)
@@ -149,6 +165,7 @@ class MultimodalStateEstimator:
         visual: VisualCueSnapshot | None = None,
         activity: ActivitySummary | None = None,
         sigh_recent: bool = False,
+        smile_or_laugh_recent: bool = False,
         snoozed: bool = False,
         confused_paused: bool = False,
         distracted_paused: bool = False,
@@ -184,9 +201,13 @@ class MultimodalStateEstimator:
         input_paused = True if act is None else act.input_paused
         convenient = (not actively_typing) and (not using_companion) and input_paused and (presence != 'unknown')
 
-        c_score, c_level, c_reasons = self._assess_confusion(
+        c_score, c_level, c_reasons, dimensions = self._assess_confusion(
             learning_mode, care_mode, presence, vis, act, sigh_recent, actively_typing
         )
+        if smile_or_laugh_recent:
+            c_score, c_level, c_reasons = c_score * .1, 0, ()
+        if act and (act.in_meeting or (act.deep_thinking and c_level < 2)):
+            convenient = False
         d_score, d_level, d_reasons, d_subkind = self._assess_distraction(
             learning_mode, care_mode, vis, act, using_companion
         )
@@ -198,7 +219,9 @@ class MultimodalStateEstimator:
             d_score, d_level, d_reasons = 0.0, 0, ()
 
         persist_records = bool(record_behaviors and s.record_behaviors)
-        if not persist_records and self._emit_records:
+        # Split at either edge of consent. An ephemeral segment collected
+        # while saving was off must never be backfilled after re-enabling.
+        if persist_records != self._emit_records:
             for kind in list(self._segments):
                 self._close_segment(kind)
         self._emit_records = persist_records
@@ -221,7 +244,7 @@ class MultimodalStateEstimator:
 
         # Level 1 subtle ambient cue (non-intrusive).
         ambient = None
-        if not snoozed and care_mode != 'quiet':
+        if not snoozed and care_mode != 'quiet' and not (act and act.in_meeting):
             if c_level >= 1 and not confused_paused and c_score >= d_score:
                 ambient = 'thinking_cue'
             elif d_level >= 1 and not distracted_paused:
@@ -229,7 +252,7 @@ class MultimodalStateEstimator:
 
         # Level 2 reminder candidate when confirmed and moment is convenient.
         feedback = None
-        if not snoozed and care_mode != 'quiet' and convenient:
+        if not snoozed and care_mode != 'quiet' and presence != 'unknown':
             c_seg = self._segments.get('confused')
             d_seg = self._segments.get('distracted')
             if (c_level >= 2 and not confused_paused and c_seg and c_seg['confirmed']
@@ -265,8 +288,11 @@ class MultimodalStateEstimator:
             distracted_reasons=d_reasons,
             convenient_to_ask=convenient,
             ambient_cue=ambient,
-            feedback_event=feedback,
+            feedback_event=feedback if convenient else None,
+            deferred_event=None if convenient else feedback,
             behavior_events=tuple(self._output),
+            distraction_kind=d_subkind,
+            confusion_dimensions=dimensions if c_level else 0,
         )
         return self.latest
 
@@ -279,17 +305,16 @@ class MultimodalStateEstimator:
         act: ActivitySummary | None,
         sigh_recent: bool,
         actively_typing: bool,
-    ) -> tuple[float, int, tuple[str, ...]]:
+    ) -> tuple[float, int, tuple[str, ...], int]:
         # Flow protection: smooth active typing indicates productive progress, not stuckness.
         if actively_typing:
-            return 0.0, 0, ()
+            return 0.0, 0, (), 0
         if act is not None and act.category == 'entertainment':
-            return 0.0, 0, ()
+            return 0.0, 0, (), 0
 
         supportive = care_mode == 'supportive'
         stag_l1 = 22.0 if supportive else 28.0
         stag_l2 = 35.0 if supportive else 45.0
-        strong_stag = 50.0 if supportive else 65.0
 
         dimensions = 0
         reasons: list[str] = []
@@ -320,7 +345,6 @@ class MultimodalStateEstimator:
             reasons.append('近期叹气')
 
         # Dimension 4: Desktop stagnation or rapid reference ping-pong
-        strong_desktop = False
         if (act is not None and act.category == 'study'
                 and learning_mode in {'computer', 'mixed'} and presence in {'present', 'unobserved'}):
             stagnant = act.study_stagnation_seconds >= stag_l2
@@ -329,9 +353,6 @@ class MultimodalStateEstimator:
                 dimensions += 1
                 score += 0.42
                 reasons.append('页面与参考资料反复切换' if ping_pong else '学习界面长时间停顿')
-                if act.study_stagnation_seconds >= strong_stag or (act.ping_pong_count_60s >= 4 and act.study_stagnation_seconds >= 18.0):
-                    strong_desktop = True
-                    score += 0.28
             elif act.study_stagnation_seconds >= stag_l1 or act.ping_pong_count_60s >= 3:
                 score += 0.25
                 reasons.append('任务推进放缓')
@@ -341,13 +362,15 @@ class MultimodalStateEstimator:
             score += 0.25
 
         score = min(1.0, score)
-        if dimensions >= 2 or strong_desktop:
+        if dimensions >= 2:
             level = 2
         elif score >= 0.22 or dimensions == 1:
             level = 1
         else:
             level = 0
-        return score, level, tuple(reasons)
+        # One entry per supporting dimension, including the weaker desktop
+        # cue. Level 2 above still requires two fully confirmed dimensions.
+        return score, level, tuple(reasons), len(reasons)
 
     def _assess_distraction(
         self,
@@ -370,7 +393,7 @@ class MultimodalStateEstimator:
         subkind = 'general'
 
         # Channel 1: Foreground entertainment / social app dwell
-        if act is not None and act.entertainment_seconds >= ent_l1:
+        if act is not None and act.category == 'entertainment' and act.entertainment_seconds >= ent_l1:
             if act.entertainment_seconds >= ent_l2:
                 score = max(score, 0.85)
                 confirmed = True

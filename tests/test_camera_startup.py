@@ -1,4 +1,6 @@
 from queue import Queue
+from pathlib import Path
+import tempfile
 from threading import Event
 from types import SimpleNamespace
 import unittest
@@ -8,7 +10,8 @@ import numpy as np
 from PySide6.QtWidgets import QApplication
 
 from study_pet.camera import VisionController
-from study_pet.vision_worker import camera_choices, capture_loop
+from study_pet.vision_config import DETECTOR_FILE, RTMPOSE_FILE
+from study_pet.vision_worker import camera_choices, capture_loop, run_analysis
 
 
 APP = QApplication.instance() or QApplication([])
@@ -55,7 +58,7 @@ class CameraStartupTests(unittest.TestCase):
         self.addCleanup(self.controller.shutdown)
         self.frame = {'type': 'frame', 'width': 2, 'height': 2, 'rgb': bytes(12)}
 
-    def test_profile_opens_only_after_first_frame_even_if_models_claim_ready(self):
+    def test_capture_opens_only_after_first_frame_even_if_models_claim_ready(self):
         c = self.controller
         c.start(0, 700)
         c.queue.put({'type': 'ready', 'text': '识别就绪'})
@@ -122,21 +125,69 @@ class CameraStartupTests(unittest.TestCase):
         ])
         self.assertEqual([item['alternatives'] for item in choices], [[(4, 1400)], [(7, 1400)]])
 
-    def test_hd_capture_keeps_original_pixels_for_sliced_detection(self):
-        original = np.zeros((960, 1280, 3), dtype=np.uint8)
-        for profile in ('yolov8s', 'yolo26_rtmpose'):
-            with self.subTest(profile=profile):
+    def test_only_resized_frames_need_a_separate_source_for_phone_crops(self):
+        for height, width in ((960,1280), (480,640)):
+            with self.subTest(resolution=(width,height)):
+                original = np.zeros((height,width,3),dtype=np.uint8)
                 cap = Mock()
                 cap.get.return_value = 30.
                 cap.read.side_effect = ((True, original), (False, None))
                 output, previews, stop = LocalQueue(), LocalQueue(), Event()
                 with (patch('cv2.VideoCapture', return_value=cap),
                       patch('study_pet.vision_worker.Thread') as analysis):
-                    capture_loop(output, stop, 'fixture.avi', preview_output=previews, model_profile=profile)
+                    analysis.return_value.start.side_effect = lambda: analysis.call_args.kwargs['args'][-1].set()
+                    capture_loop(output, stop, 'fixture.avi', preview_output=previews)
 
                 latest = analysis.call_args.kwargs['args'][0].frame
-                self.assertEqual(latest.image.shape, (720, 960, 3))
-                self.assertIs(latest.original_image, original if profile == 'yolo26_rtmpose' else None)
+                self.assertEqual(latest.image.shape, (min(720,height), min(960,width), 3))
+                self.assertIs(latest.original_image, original if width > 960 else None)
                 preview = previews.get_nowait()
-                self.assertEqual((preview['width'], preview['height']), (960, 720))
+                self.assertEqual((preview['width'],preview['height']), (min(960,width),min(720,height)))
                 cap.release.assert_called_once()
+
+    def test_missing_required_model_names_the_file_and_stops_without_fallback(self):
+        for missing in (DETECTOR_FILE, RTMPOSE_FILE):
+            with self.subTest(missing=missing), tempfile.TemporaryDirectory() as tmp:
+                output, stop, ready = LocalQueue(), Event(), Event()
+                stop.wait = Mock(side_effect=AssertionError('Missing model must fail before wait'))
+                # Simulate the presence of the detector only for the pose failure.
+                with (patch('study_pet.vision.MODEL_DIR', Path(tmp)),
+                      patch('study_pet.vision.VisionEngine') as face,
+                      patch('study_pet.vision_pipeline.ParallelAnalysis') as pipeline,
+                      patch('study_pet.vision_worker.logging.exception')):
+                    if missing == RTMPOSE_FILE:
+                        with patch('study_pet.vision.PhoneDetector') as detector:
+                            run_analysis(None, stop, output, '视频测试', ready=ready)
+                            detector.assert_called_once()
+                    else:
+                        run_analysis(None, stop, output, '视频测试', ready=ready)
+                    error = output.get_nowait()
+                    self.assertEqual(error['type'], 'error')
+                    self.assertIn(missing, error['text'])
+                    self.assertTrue(stop.is_set())
+                    self.assertFalse(ready.is_set())
+                    self.assertTrue(output.empty())
+                    pipeline.assert_not_called()
+                    face.return_value.close.assert_called_once()
+
+    def test_unavailable_attention_never_substitutes_a_hand_only_classifier(self):
+        output, stop, ready = LocalQueue(), Event(), Event()
+        stop.wait = Mock(side_effect=stop.set)
+        with (patch('study_pet.vision.VisionEngine') as face,
+              patch('study_pet.vision.PhoneDetector') as detector,
+              patch('study_pet.body_pose.RTMPoseBody') as pose,
+              patch('study_pet.phone_attention.PhoneAttentionEngine', side_effect=FileNotFoundError),
+              patch('study_pet.vision_pipeline.ParallelAnalysis') as pipeline,
+              patch('study_pet.vision_worker.logging.exception')):
+            run_analysis(None, stop, output, '视频测试', ready=ready)
+            detector.assert_called_once()
+            self.assertEqual(pose.call_args.args[0].name, RTMPOSE_FILE)
+            self.assertIs(pipeline.call_args.kwargs['body'], pose.return_value)
+            self.assertIsNone(pipeline.call_args.kwargs['attention'])
+            self.assertTrue(ready.is_set())
+            status = output.get_nowait()
+            self.assertEqual(status['type'], 'ready')
+            self.assertIn('已暂停手机判断', status['text'])
+            self.assertIn('YOLO26s + RTMPose-s', status['text'])
+            face.return_value.close.assert_called_once()
+            pose.return_value.close.assert_called_once()

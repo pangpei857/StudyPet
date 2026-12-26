@@ -36,7 +36,18 @@ HOP_SECONDS = 0.25
 
 
 @dataclass(frozen=True)
+class AudioCueEvent:
+    kind: str
+    timestamp: float
+    score: float
+    acoustic_ok: bool = True
+    playback_active: bool = False
+    source: str = 'yamnet'
+
+
+@dataclass(frozen=True)
 class SighCandidate:
+    kind = 'sigh'
     timestamp: float
     score: float
     acoustic_ok: bool = True
@@ -150,6 +161,113 @@ class YAMNet:
         self._classifier.close()
 
 
+NVV_MODEL_PATH = MODEL_PATH.with_name('nvv-multiclass.onnx')
+NVV_LABELS = {'Sneeze': 'sneeze', 'Cough': 'cough', 'Throat clearing': 'cough', 'Laughter': 'laughter'}
+
+
+def vocal_envelope(samples, rate):
+    """Require sustained energy in consecutive 20 ms frames, rejecting isolated clicks."""
+    x = np.asarray(samples, dtype=np.float32).reshape(-1)
+    width = max(1, round(rate * .02))
+    if rate <= 0 or x.size < 5 * width or not usable_signal(x):
+        return False
+    blocks = x[:x.size // width * width].reshape(-1, width)
+    levels = np.sqrt(np.mean(blocks ** 2, axis=1))
+    active = levels >= max(.004, float(levels.max()) * .18)
+    if np.max(np.convolve(active, np.ones(5), 'valid')) < 5:
+        return False
+    spectrum = np.abs(np.fft.rfft(x * np.hanning(len(x)))) ** 2
+    hz = np.fft.rfftfreq(len(x), 1 / rate)
+    return bool(spectrum[(hz >= 100) & (hz <= 5500)].sum() > spectrum.sum() * .40)
+
+
+class NVVGate:
+    def __init__(self):
+        self.last = {}
+
+    def observe(self, scores, timestamp, *, acoustic_ok, playback_active=False, source='yamnet'):
+        if not acoustic_ok or not math.isfinite(timestamp):
+            return None
+        label = max(NVV_LABELS, key=lambda key: scores.get(key, 0.))
+        kind, score = NVV_LABELS[label], float(scores.get(label, 0.))
+        noise = max(scores.get(key, 0.) for key in ('Computer keyboard', 'Mouse click', 'Typing',
+                    'Speech', 'Singing', 'Music', 'Silence'))
+        if not (max(.82 if playback_active else .48, noise + .18) <= score <= 1):
+            return None
+        if timestamp - self.last.get(kind, -math.inf) < (1.5 if kind == 'cough' else 4):
+            return None
+        self.last[kind] = timestamp
+        return AudioCueEvent(kind, timestamp, score, True, playback_active, source)
+
+
+class NVVDetector:
+    """Optional CPU ONNX waveform [1,N] at 16 kHz, probabilities [...,4]
+    in sigh/sneeze/cough/laughter order. A fifth trailing yawn class is ignored.
+    Recheck the model on file changes. Fail back to bundled YAMNet on errors.
+    """
+    def __init__(self, path=NVV_MODEL_PATH, yamnet=None):
+        self.path = Path(path)
+        self.yamnet = yamnet
+        self.owns_model = yamnet is None
+        self.session = self.revision = None
+        self.gate = NVVGate()
+        self.last_sigh = -math.inf
+
+    def _custom(self, window, rate):
+        try:
+            stamp = self.path.stat().st_mtime_ns
+        except OSError:
+            self.session = self.revision = None
+            return None
+        if stamp != self.revision:
+            self.revision, self.session = stamp, None
+            import onnxruntime as ort
+            opts = ort.SessionOptions()
+            opts.intra_op_num_threads = 2
+            self.session = ort.InferenceSession(str(self.path), opts, providers=['CPUExecutionProvider'])
+        if self.session is None:
+            return None
+        spec = self.session.get_inputs()[0]
+        x = resample_audio(window, rate)
+        size = spec.shape[-1]
+        if isinstance(size, int) and 0 < size <= 128000:
+            x = np.pad(x[-size:], (max(0, size-len(x)), 0))
+        out = np.asarray(self.session.run(None, {spec.name: x[None]})[0])
+        if out.shape[-1] not in (4, 5) or not np.isfinite(out).all():
+            raise ValueError('invalid NVV model output')
+        scores = out.reshape(-1, out.shape[-1]).max(axis=0)
+        return dict(zip(('Sigh', 'Sneeze', 'Cough', 'Laughter'), scores))
+
+    def detect(self, window, rate, timestamp, playback_active=False):
+        clip = window[-round(rate * WINDOW_SECONDS):]
+        if not vocal_envelope(clip, rate):
+            return None
+        try:
+            scores = self._custom(window, rate)
+        except Exception:
+            self.session = None
+            scores = None
+        source = 'nvv'
+        if scores is None:
+            source = 'yamnet'
+            try:
+                if self.yamnet is None:
+                    self.yamnet = YAMNet()
+                scores = self.yamnet.scores(clip, rate)
+            except (OSError, ImportError, RuntimeError, ValueError):
+                return None
+        elif (scores['Sigh'] >= (.85 if playback_active else .6) and scores['Sigh'] == max(scores.values())
+              and timestamp - self.last_sigh >= 15 and acoustic_sigh_profile(window, rate).breath_like):
+            self.last_sigh = timestamp
+            return AudioCueEvent('sigh', timestamp, float(scores['Sigh']), True, playback_active, source)
+        return self.gate.observe(scores, timestamp, acoustic_ok=True, playback_active=playback_active, source=source)
+
+    def close(self):
+        if self.owns_model and self.yamnet is not None:
+            self.yamnet.close()
+        self.session = None
+
+
 class LiveSighDetector:
     """Use the trained ONNX when installed; existing installs keep their bundled detector."""
 
@@ -261,6 +379,7 @@ def _listen(stop, report, *, sensitivity='balanced', playback_probe=None,
     def report_window(*values):
         report('window', values)
 
+    nvv = None if diagnostics else NVVDetector(yamnet=None if detector.surround else detector.model)
     from .playback_meter import PlaybackMeter
     meter=PlaybackMeter()
     probe=playback_probe or meter.peak
@@ -358,7 +477,16 @@ def _listen(stop, report, *, sensitivity='balanced', playback_probe=None,
                                 and personal_score >= personal_sigh.threshold_for(sensitivity)):
                             last_personal=now
                             candidate=SighCandidate(now, personal_score, True, False, source='personal')
+                    other = nvv.detect(window, rate, timestamp, playback_active) if nvv else None
+                    if other and (other.kind != 'sigh' or timestamp - last_personal >= 15):
+                        candidate = other
+                        if other.kind == 'sigh':
+                            last_personal = timestamp
+                            detector.last_event = timestamp
                     if candidate and not stop.is_set() and not interrupted.is_set():
+                        if isinstance(candidate, SighCandidate) and not diagnostics:
+                            candidate = AudioCueEvent('sigh', candidate.timestamp, candidate.score,
+                                candidate.acoustic_ok, candidate.playback_active, candidate.source)
                         report('candidate', candidate)
         except (sounddevice.PortAudioError, OSError, RuntimeError, ValueError):
             report('error', '本地音频感知已停止。请检查麦克风权限和设备后重试。')
@@ -368,6 +496,7 @@ def _listen(stop, report, *, sensitivity='balanced', playback_probe=None,
         report('error', '找不到可用麦克风。请检查设备和 Windows 麦克风权限。')
     finally:
         meter.close()
+        if nvv: nvv.close()
         detector.model.close()
 
 
@@ -482,7 +611,7 @@ class AudioSensing(QObject):
             self._failed = True
             self._set_status(data)
         elif kind == 'candidate' and 0 <= time.monotonic() - data.timestamp <= self.MAX_CANDIDATE_AGE_SECONDS:
-            self._set_status(self._listening_status()+' · 最近记录到叹气候选')
+            self._set_status(self._listening_status()+' · 收到声音线索')
             self.candidate.emit(data)
 
     def _listening_status(self):

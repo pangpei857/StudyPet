@@ -5,19 +5,32 @@ import statistics
 import tempfile
 import time
 
-from .vision_profiles import BODY_POINT_MIN_SCORE, DEFAULT_VISION_PROFILE, VISION_PROFILES
+from .vision_config import BODY_POINT_MIN_SCORE, VISION_LABEL
 
 
-def run(companion,preview=None,fixtures=None,model_profile=DEFAULT_VISION_PROFILE):
+def run(companion,preview=None,fixtures=None):
     import cv2
     import numpy as np
     from PySide6.QtTest import QTest
-    from .vision import VisionEngine
+    from .perception import Box, FaceFeatures, Observation
+    from .phone_attention import PhoneAttentionEngine
+    from .vision import MODEL_DIR, VisionEngine
 
-    profile=VISION_PROFILES[model_profile]
     results=[];portrait=None;phone_image=None
-    with VisionEngine(detector_file=profile.detector_file,slice_phones=profile.slice_phones) as engine:
-        rgb,empty=engine.analyze(np.zeros((480,640,3),dtype=np.uint8))
+    # Exercise all three ONNX signatures even when the supplied video has no
+    # phone or the worker is allowed to continue without phone attention.
+    blank = np.zeros((480,640,3),dtype=np.uint8)
+    face_box = Box(.3, .1, .6, .4)
+    hand = tuple((.42 + .025 * (i % 4), .62 + .025 * (i // 4)) for i in range(21))
+    probe = Observation(0., (Box(.38,.58,.54,.83,.95),), (hand,), (face_box,),
+                        face_features=(FaceFeatures(face_box, yaw=0., pitch=0.),))
+    attention = PhoneAttentionEngine(MODEL_DIR)
+    sample = next(attention.measure(blank, probe))
+    assert sample.holding is not None and np.isfinite(sample.features()).all()
+    assert not attention.classify(sample)[0], 'Blank image was classified as phone use'
+    del attention
+    with VisionEngine() as engine:
+        rgb,empty=engine.analyze(blank)
         assert not empty.phones and not empty.faces
         if fixtures:
             fixtures=Path(fixtures)
@@ -36,7 +49,6 @@ def run(companion,preview=None,fixtures=None,model_profile=DEFAULT_VISION_PROFIL
                 if observation.phones and phone_image is None:phone_image=bgr
             assert phone_image is not None,'No COCO phone fixture was detected'
     companion.show_camera();panel=companion.camera_panel;controller=companion.vision_controller
-    panel.model_profile.setCurrentIndex(panel.model_profile.findData(model_profile))
     # This check explicitly enters video-test mode: no automatic pet feedback.
     frames=[];observations=[];frame_times=[];result_times=[]
     def receive_frame(item):frames.append(item);frame_times.append(time.monotonic())
@@ -51,18 +63,16 @@ def run(companion,preview=None,fixtures=None,model_profile=DEFAULT_VISION_PROFIL
         for _ in range(300):writer.write(image)
         writer.release();panel._video_mode=True
         try:
-            assert controller.start(str(path),model_profile=model_profile)
+            assert controller.start(str(path))
             deadline=time.monotonic()+35
-            needs_pose=profile.body_model is not None and portrait is not None
-            needs_head=profile.head_model is not None and portrait is not None
+            needs_pose=portrait is not None
             def visible_points(observation):
                 return sum(point[2]>=BODY_POINT_MIN_SCORE for point in observation.body_points)
             while time.monotonic()<deadline and controller.state!='error':
                 enough_frames=len(frames)>=60 and len(observations)>=15
                 has_detection=any(o.phone_timestamp is not None for o in observations)
                 has_pose=not needs_pose or any(visible_points(o)>=4 for o in observations)
-                has_head=not needs_head or any(o.head_pitch is not None for o in observations)
-                if enough_frames and has_detection and has_pose and has_head:break
+                if enough_frames and has_detection and has_pose:break
                 QTest.qWait(10)
             intervals=[(b-a)*1000 for a,b in zip(frame_times[5:],frame_times[6:])]
             phone_times=[o.phone_ms for o in observations if o.phone_ms>0]
@@ -74,24 +84,19 @@ def run(companion,preview=None,fixtures=None,model_profile=DEFAULT_VISION_PROFIL
                 'median_face_age_ms':round(statistics.median((t-o.timestamp)*1000 for t,o in zip(result_times,observations)),1) if observations else None}
             if observations:
                 metrics.update(face_hz=round(observations[-1].face_fps,1),phone_hz=round(observations[-1].phone_fps,1))
-            if profile.body_model is not None:
-                body_times=[o.body_ms for o in observations if o.person_fresh and o.body_ms>0]
-                metrics.update(max_visible_body_points=max(map(visible_points,observations),default=0),
-                               median_body_ms=round(statistics.median(body_times),1) if body_times else None)
-            if profile.head_model is not None:
-                head_times=[o.head_ms for o in observations if o.head_pitch is not None and o.head_ms>0]
-                metrics.update(head_observations=sum(o.head_pitch is not None for o in observations),
-                               median_head_ms=round(statistics.median(head_times),1) if head_times else None)
+            body_times=[o.body_ms for o in observations if o.person_fresh and o.body_ms>0]
+            metrics.update(max_visible_body_points=max(map(visible_points,observations),default=0),
+                           median_body_ms=round(statistics.median(body_times),1) if body_times else None)
             if preview:
                 target=Path(preview);target.parent.mkdir(parents=True,exist_ok=True)
                 panel.grab().save(str(target))
-                target.with_suffix('.json').write_text(json.dumps({'model_profile':model_profile,'pipeline':metrics,'fixtures':results},indent=2),encoding='utf-8')
+                target.with_suffix('.json').write_text(json.dumps({'detector_and_pose':VISION_LABEL,'pipeline':metrics,'fixtures':results},indent=2),encoding='utf-8')
             assert len(frames)>=60,controller.message
             assert len(observations)>=15,'Independent feature analysis did not publish results'
             assert phone_times,'Independent phone analysis did not publish results'
-            assert profile.label in controller.message, f'Worker did not start the requested profile: {controller.message}'
+            assert any(o.phone_attention and o.phone_attention.reason != 'model' for o in observations), 'Phone attention failed to start'
+            assert VISION_LABEL in controller.message, f'Worker did not load the expected models: {controller.message}'
             if needs_pose:assert metrics['max_visible_body_points']>=4, 'Body keypoints were not delivered to the preview'
-            if needs_head:assert metrics['head_observations']>0, 'SemiUHPE head angles were not delivered'
             if portrait is not None:assert any(o.has_primary and o.brow_reliable for o in observations),'Async primary face/blendshape tracking failed'
             # Compare against the actual expensive model, not the arbitrary
             # face-worker rate: a 15 Hz preview and 15 Hz face worker may be
@@ -115,7 +120,7 @@ def run(companion,preview=None,fixtures=None,model_profile=DEFAULT_VISION_PROFIL
     print('VISION_FIXTURE_RESULTS',results,flush=True)
 
 
-def check_camera(controller, profile, preview):
+def check_camera(controller, preview):
     from PySide6.QtTest import QTest
 
     devices = []
@@ -131,7 +136,7 @@ def check_camera(controller, profile, preview):
             QTest.qWait(30)
         assert devices, 'No physical camera enumerated'
         device = devices[0]
-        assert controller.start(device['index'], device['backend'], alternatives=device['alternatives'], model_profile=profile)
+        assert controller.start(device['index'], device['backend'], alternatives=device['alternatives'])
         deadline = time.monotonic() + 45
         while (len(frames) < 10 or not observations) and time.monotonic() < deadline and controller.state != 'error':
             QTest.qWait(30)

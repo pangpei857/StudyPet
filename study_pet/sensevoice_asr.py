@@ -7,7 +7,6 @@ from pathlib import Path
 import re
 import sys
 import threading
-import time
 import urllib.error
 import urllib.request
 

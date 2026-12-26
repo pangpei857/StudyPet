@@ -2,7 +2,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 import numpy as np
-from study_pet.vision import decode_phones,decode_persons,decode_yolo26,enhance_low_light,face_measurements,PhoneDetector,VisionEngine
+from study_pet.vision import decode_phones,decode_persons,enhance_low_light,face_measurements,PhoneDetector,VisionEngine
 from study_pet.perception import Box,FaceFeatures,Observation,VisionSettings
 from study_pet.vision_behavior import head_down
 
@@ -34,16 +34,20 @@ class PhoneDecoderTests(unittest.TestCase):
         self.assertEqual(len(people),1);self.assertEqual(len(phones),1)
         self.assertEqual(people[0].x1,phones[0].x1)
 
-    def test_end_to_end_yolo26_uses_corner_coordinates_and_class_thresholds(self):
-        output = np.array([[[240,200,400,440,.83,67], [80,60,600,620,.93,0],
-                            [32,200,48,225,.36,67], [20,100,400,400,.89,73],
-                            [np.nan,100,300,400,.9,67]]], dtype=np.float32)
-        phones, people = decode_yolo26(output,640,480,1.,0,80)
-        self.assertEqual(len(phones),1)
-        self.assertEqual(len(people),1)
-        self.assertAlmostEqual(phones[0].x1,240/640)
-        self.assertAlmostEqual(phones[0].y2,360/480)
-        self.assertEqual((people[0].y1,people[0].y2),(0.,1.))
+    def test_packaged_detector_uses_raw_yolo26s_output_and_local_crops(self):
+        detector = PhoneDetector()
+        self.assertTrue(detector.slice_phones)
+        self.assertEqual(detector.size,640)
+        self.assertEqual(list(detector.session.get_outputs()[0].shape),[1,84,8400])
+        self.assertEqual(detector.detect_objects(np.zeros((480,640,3),np.uint8)),((),()))
+
+    def test_wrong_detector_export_is_rejected_at_startup(self):
+        with patch('onnxruntime.InferenceSession') as create:
+            session = create.return_value
+            session.get_inputs.return_value = [SimpleNamespace(name='images',shape=[1,3,640,640])]
+            session.get_outputs.return_value = [SimpleNamespace(shape=[1,300,6])]
+            with self.assertRaisesRegex(ValueError, 'YOLO26s'):
+                PhoneDetector()
 
 
 class PhoneSliceTests(unittest.TestCase):

@@ -8,6 +8,14 @@ from pathlib import Path
 import re
 
 
+# Mode, tone, and timing are applied together only on an explicit preset change.
+ROLE_PRESETS = {
+    'efficiency': ('效率管家', 'balanced', 'concise', 'drop_typing', 2.0),
+    'coach': ('轻监督助手', 'balanced', 'playful', 'breakpoint', 2.0),
+    'buddy': ('学习伙伴 / 情感搭子', 'supportive', 'playful', 'breakpoint', 1.5),
+    'quiet': ('安静自习室搭子', 'quiet', 'calm', 'ambient', 2.0),
+}
+
 STYLE_PRESETS = {
     'warm': ('温和搭子', '温和、亲切、像贴心的工位好朋友，不居高临下。'),
     'concise': ('干脆高效', '简洁利落、先给结论和下一步，少废话、不寒暄。'),
@@ -81,7 +89,7 @@ def _clean(text, limit=80):
 def _default_data():
     return {
         'user_name': '',
-        'style_preset': 'warm',
+        'style_preset': 'playful',
         'verbosity': 'normal',
         'emoji_level': 'light',
         'tone_notes': [],
@@ -160,7 +168,7 @@ class PersonaProfile:
         return self.save()
 
     def reset_style(self):
-        self.data['style_preset'] = 'warm'
+        self.data['style_preset'] = 'playful'
         self.data['verbosity'] = 'normal'
         self.data['emoji_level'] = 'light'
         self.data['tone_notes'] = []
@@ -195,7 +203,7 @@ class PersonaProfile:
         d = self.data
         return bool(
             d['user_name']
-            or d['style_preset'] != 'warm'
+            or d['style_preset'] != 'playful'
             or d['verbosity'] != 'normal'
             or d['emoji_level'] != 'light'
             or d['tone_notes']
@@ -267,8 +275,6 @@ class PersonaProfile:
 
     def prompt_block(self):
         """Format active persona and user profile as clear instructions for DeepSeek."""
-        if not self.is_customized():
-            return ''
         d = self.data
         lines = []
         if d['user_name']:

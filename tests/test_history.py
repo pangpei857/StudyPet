@@ -5,7 +5,7 @@ import unittest
 import sqlite3
 from contextlib import closing
 
-from study_pet.history import HistoryStore,LOCAL_ZONE,local_day,stamp
+from study_pet.history import HistoryStore,LOCAL_ZONE,stamp
 from study_pet.focus import FocusSession
 from study_pet.storage import Store
 

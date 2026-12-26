@@ -5,14 +5,10 @@ import cv2
 import numpy as np
 
 
-RTMPOSE_FILE = 'rtmpose_s_body7.onnx'
-MEDIAPIPE_POSE_FILE = 'pose_landmarker_lite.task'
-
 _INPUT_WIDTH = 192
 _INPUT_HEIGHT = 256
 _PIXEL_MEAN = np.array([123.675, 116.28, 103.53], dtype=np.float32)
 _PIXEL_STD = np.array([58.395, 57.12, 57.375], dtype=np.float32)
-_MEDIAPIPE_TO_COCO = (0, 2, 5, 7, 8, 11, 12, 13, 14, 15, 16, 23, 24, 25, 26, 27, 28)
 
 
 def _frame_point(x, y, score):
@@ -38,6 +34,7 @@ class RTMPoseBody:
         options = ort.SessionOptions()
         options.intra_op_num_threads = 2
         options.inter_op_num_threads = 1
+        options.add_session_config_entry('session.intra_op.allow_spinning', '0')
         self.session = ort.InferenceSession(str(model_path), sess_options=options,
                                             providers=['CPUExecutionProvider'])
         self.input_name = self.session.get_inputs()[0].name
@@ -67,46 +64,3 @@ class RTMPoseBody:
 
     def close(self):
         self.session = None
-
-
-class MediaPipeBody:
-    """MediaPipe Pose Landmarker Lite, with its output mapped into COCO-17 order."""
-
-    def __init__(self, model_path):
-        import mediapipe as mp
-
-        self.mp = mp
-        vision = mp.tasks.vision
-        options = vision.PoseLandmarkerOptions(
-            base_options=mp.tasks.BaseOptions(model_asset_buffer=model_path.read_bytes()),
-            running_mode=vision.RunningMode.IMAGE,
-            num_poses=1,
-        )
-        self.detector = vision.PoseLandmarker.create_from_options(options)
-
-    def estimate(self, bgr, person):
-        height, width = bgr.shape[:2]
-        crop = _person_crop(person, width, height)
-        if crop is None:
-            return ()
-        cx, cy, crop_width, crop_height = crop
-        left, right = max(0, int(cx-.625*crop_width)), min(width, math.ceil(cx+.625*crop_width))
-        top, bottom = max(0, int(cy-.625*crop_height)), min(height, math.ceil(cy+.625*crop_height))
-        rgb = cv2.cvtColor(bgr[top:bottom, left:right], cv2.COLOR_BGR2RGB)
-        image = self.mp.Image(image_format=self.mp.ImageFormat.SRGB, data=rgb)
-        poses = self.detector.detect(image).pose_landmarks
-        if not poses or len(poses[0]) < 33:
-            return ()
-        points = []
-        for index in _MEDIAPIPE_TO_COCO:
-            landmark = poses[0][index]
-            score = landmark.visibility if landmark.visibility is not None else 0.
-            if landmark.presence is not None:
-                score = min(score, landmark.presence)
-            x = (left + landmark.x * (right-left)) / width
-            y = (top + landmark.y * (bottom-top)) / height
-            points.append(_frame_point(x, y, score))
-        return tuple(points)
-
-    def close(self):
-        self.detector.close()

@@ -12,10 +12,10 @@ from PySide6.QtWidgets import QApplication
 
 from study_pet.chat_store import ChatStore
 from study_pet.focus import FocusSession
-from study_pet.history import HistoryStore,LOCAL_ZONE,stamp
+from study_pet.history import LOCAL_ZONE,stamp
 from study_pet.history_ui import HistoryPanel
 from study_pet.storage import Store
-from study_pet.summary_core import build_facts,local_summary,summary_messages,parse_ai_summary
+from study_pet.summary_core import build_facts,summary_messages,parse_ai_summary
 from study_pet.summary_service import SummaryService
 
 APP=QApplication.instance() or QApplication([])
@@ -205,6 +205,49 @@ class SummaryTests(unittest.TestCase):
         valid['learning_points'][0]['turn_ids']=['invented']
         with self.assertRaises(ValueError):parse_ai_summary(json.dumps(valid),ids)
         with self.assertRaises(ValueError):parse_ai_summary('',ids)
+
+    def test_card_memory_report_reader_and_ai_refresh_same_file(self):
+        from study_pet.history_ui import SessionCard
+        from study_pet.long_term_memory import LongTermMemory
+        self.elapsed(120)
+        folder = self.directory/'vault'
+        self.store.save(summary_directory=str(folder))
+        client=FakeClient()
+        service=SummaryService(self.store,client=client)
+        service.memory=LongTermMemory(self.directory)
+        key=self.session.round_id
+        turn=self.chats.start_turn(self.conversation,'PRIVATE','chat','test',key)
+        self.chats.update_turn(turn,'PRIVATE','complete')
+        record=service.ensure_session(key)
+        card=SessionCard(service,record)
+        self.assertFalse(card.isModal())
+        card.tags['有卡点待续'].click()
+        card.note.setText('边界条件怎么选')
+        card.save.click()
+        path,=folder.rglob('*.md')
+        self.assertIn('边界条件怎么选',path.read_text(encoding='utf8'))
+        self.assertTrue(service.memory.search('边界条件',kinds={'open_question'}))
+        with patch('study_pet.summary_service.KeyVault') as vault:
+            vault.return_value.load.return_value='test-only'
+            self.assertTrue(service.request_ai('session',key,consent=True))
+        self.assertNotIn('PRIVATE',str(client.requests))
+        client.complete({'learning_points':[],'open_questions':[{'text':'递推关系如何证明','turn_ids':[turn]}],
+                         'suggestions':['画一张表格']})
+        self.assertEqual(list(folder.rglob('*.md')),[path])
+        self.assertIn('画一张表格',path.read_text(encoding='utf8'))
+        self.assertTrue(service.memory.search('递推关系',kinds={'open_question'}))
+        panel=HistoryPanel(self.h,summary_service=service)
+        self.addCleanup(panel.deleteLater)
+        panel.refresh_data()
+        self.assertEqual(panel.tabs.tabText(0),'学习总结')
+        self.assertIn('画一张表格',panel.summary_text.toPlainText())
+        panel.report_list.setCurrentRow(0)
+        self.assertEqual(panel.summary_scope.currentData(),'day')
+        panel.report_list.setCurrentRow(1)
+        self.assertEqual(panel.summary_selection(),('session',key))
+        with patch.object(service,'open_report') as opened:
+            panel.open_folder.click()
+            opened.assert_called_once_with(key,True)
 
     def test_history_panel_local_note_and_event_correction(self):
         self.elapsed(30);self.h.upsert_behavior(self.session.round_id,self.event('phone',10))

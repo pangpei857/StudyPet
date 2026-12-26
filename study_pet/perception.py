@@ -1,10 +1,8 @@
 """Media-free observations and conservative, time-based companion feedback."""
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, replace
 import math
 import statistics
 import time
-
-from .vision_profiles import DEFAULT_VISION_PROFILE, VISION_PROFILES
 
 
 @dataclass(frozen=True)
@@ -17,6 +15,18 @@ class Box:
 
     def contains(self, x, y, margin=0.0):
         return self.x1-margin <= x <= self.x2+margin and self.y1-margin <= y <= self.y2+margin
+
+    def same_device(self, other):
+        """Associate a raw and a smoothed phone box despite minor hand movement."""
+        from .face_tracking import area, overlap, valid
+        if other is None or not valid(self) or not valid(other):
+            return False
+        a, b = area(self), area(other)
+        return .28 <= a / b <= 3.6 and overlap(self, other) >= .30 * min(a, b)
+
+    def touches_hand(self, hand):
+        margin = min(.055, max(.018, (self.x2 - self.x1) * .2))
+        return sum(self.contains(x, y, margin) for x, y in hand) >= 3
 
 
 @dataclass(frozen=True)
@@ -62,8 +72,11 @@ class FaceFeatures:
 
     @property
     def eyes_down(self):
-        values=dict(self.blendshapes)
-        return (values.get('eyeLookDownLeft',0.)+values.get('eyeLookDownRight',0.))/2
+        return self._weighted_pair('eyeLookDownLeft', 'eyeLookDownRight')
+
+    @property
+    def eyes_up(self):
+        return self._weighted_pair('eyeLookUpLeft', 'eyeLookUpRight')
 
     @property
     def brow_inner_up(self) -> float:
@@ -73,6 +86,10 @@ class FaceFeatures:
     @property
     def eye_squint(self) -> float:
         return self._weighted_pair('eyeSquintLeft', 'eyeSquintRight')
+
+    @property
+    def smile_score(self) -> float:
+        return self._weighted_pair('mouthSmileLeft', 'mouthSmileRight') if self.quality_ok else 0.
 
     @property
     def mouth_press(self) -> float:
@@ -99,6 +116,12 @@ class FaceFeatures:
         return self._weighted_pair('eyeBlinkLeft', 'eyeBlinkRight')
 
     @property
+    def gaze_visible(self) -> bool:
+        # Looking down can also narrow the eyelids. Suppress strong blinks
+        # only when the down-looking cue does not explain that appearance.
+        return self.quality_ok and not (self.eye_blink > .75 and self.eyes_down < .55)
+
+    @property
     def jaw_open(self) -> float:
         value = dict(self.blendshapes).get('jawOpen', 0.0)
         return max(0.0, min(1.0, value)) if math.isfinite(value) else 0.0
@@ -117,6 +140,21 @@ class FaceFeatures:
         up = (values.get('eyeLookUpLeft', 0.0) + values.get('eyeLookUpRight', 0.0)) / 2.0
         best = max(horiz, up)
         return max(0.0, min(1.0, best)) if math.isfinite(best) else 0.0
+
+
+@dataclass(frozen=True)
+class PhoneAttention:
+    """One independently sampled decision. No pixels, maps or biometric templates."""
+    timestamp: float
+    owner: int | None
+    active: bool | None
+    reason: str
+    target: Box | None = None
+    gaze_point: tuple[float, float] | None = None
+    alignment: float | None = None
+    in_frame: float | None = None
+    holding: float | None = None
+    elapsed_ms: float = 0.
 
 
 @dataclass(frozen=True)
@@ -150,15 +188,13 @@ class Observation:
     brow_active: bool | None = None
     body_points: tuple[tuple[float, float, float], ...] = ()
     body_ms: float = 0.0
-    head_model_enabled: bool = False
-    head_pitch: float | None = None
-    head_yaw: float | None = None
-    head_roll: float | None = None
-    head_timestamp: float | None = None
-    head_ms: float = 0.0
     person_state: str | None = None
     primary_person: int | None = None
     torso_verified: bool = False
+    hand_roi: Box | None = None
+    phone_attention: PhoneAttention | None = None
+    projected_phones: tuple[Box, ...] = ()
+    unassigned_phone: bool = False
 
     @property
     def primary_body(self):
@@ -198,15 +234,47 @@ class Observation:
         phone_fresh=(self.phone_fresh and self.phone_timestamp is not None
             and 0<=now-self.phone_timestamp<=.95
             and abs(self.timestamp-self.phone_timestamp)<=.85)
-        return replace(self,face_fresh=face_fresh,phone_fresh=phone_fresh,
+        attention = self.phone_attention
+        if attention is not None and (not face_fresh or not phone_fresh
+                or not 0 <= now - attention.timestamp <= .80):
+            attention = PhoneAttention(self.timestamp, self.primary_id, None, 'stale')
+        return replace(self,face_fresh=face_fresh,phone_fresh=phone_fresh,phone_attention=attention,
             person_fresh=self.person_fresh and phone_fresh,
             torso_verified=self.torso_verified and face_fresh and self.frame_ok,
             body_points=self.body_points if self.person_fresh and phone_fresh and self.frame_ok else (),
             brow_valid=self.brow_valid and face_fresh,
             brow_score=self.brow_score if face_fresh else 0.,
-            eyes_down=self.eyes_down if face_fresh else 0.,
-            head_pitch=self.head_pitch if face_fresh and self.head_timestamp is not None
-                and 0<=now-self.head_timestamp<=.9 else None)
+            eyes_down=self.eyes_down if face_fresh else 0.)
+
+    @property
+    def phone_in_use(self) -> bool | None:
+        """Shared tri-state signal for reminders, behavior logging and the panel."""
+        if not (self.has_primary and self.frame_ok and self.phone_fresh):
+            return None
+        attention = self.phone_attention
+        if attention is None:
+            return None
+        if attention.owner != self.primary_id or not 0 <= self.timestamp - attention.timestamp <= .80:
+            return None
+        if attention.active:
+            if not any(phone.same_device(attention.target) for phone in self.phones):
+                return None
+            feature = self.primary_features
+            if feature is None or not feature.gaze_visible:
+                return None
+        return attention.active
+
+    def phone_tick(self, previous):
+        """Return capture time and elapsed evidence, or no step for a reused result."""
+        if self.phone_attention is None:
+            return self.timestamp, None
+        stamp = self.phone_attention.timestamp
+        if previous is None:
+            return stamp, 0.
+        if stamp <= previous:
+            return stamp, None
+        elapsed = stamp - previous
+        return stamp, elapsed if elapsed <= .8 else 0.
 
     @property
     def phone_near_hand(self):
@@ -217,10 +285,8 @@ class Observation:
         if not self.frame_ok or not self.face_fresh or not self.phone_fresh or not self.phones:
             return False
         for phone in self.phones:
-            margin=min(.055,max(.018,(phone.x2-phone.x1)*.2))
-            for hand in self.hands:
-                if sum(phone.contains(x,y,margin) for x,y in hand)>=3:
-                    return True
+            if any(phone.touches_hand(hand) for hand in self.hands):
+                return True
         if len(self.body_points) >= 11:
             looking_down = self.eyes_down >= 0.35
             for elbow_idx, wrist_idx in ((7, 9), (8, 10)):
@@ -281,7 +347,6 @@ class VisionSettings:
     neutral_yaw: float | None = None
     neutral_pitch: float | None = None
     neutral_roll: float | None = None
-    neutral_head_pitch: float | None = None
     neutral_shoulder_y: float | None = None
     neutral_shoulder_width: float | None = None
     neutral_face_width: float | None = None
@@ -291,7 +356,6 @@ class VisionSettings:
     learning_mode: str = 'mixed'
     presence_seconds: int = 12
     record_behaviors: bool = True
-    model_profile: str = DEFAULT_VISION_PROFILE
     confused_enabled: bool = True
     distracted_enabled: bool = True
 
@@ -304,20 +368,16 @@ class VisionSettings:
             if isinstance(data.get(key),bool):setattr(result,key,data[key])
         for key,lo,hi in (('phone_seconds',3,60),('care_seconds',2,30),('cooldown_seconds',30,600),('head_seconds',10,180),('presence_seconds',5,60)):
             value=data.get(key)
-            if isinstance(value,(int,float)) and math.isfinite(value):setattr(result,key,max(lo,min(hi,int(value))))
+            if type(value) in (int,float) and math.isfinite(value):setattr(result,key,max(lo,min(hi,int(value))))
         for key,lo,hi in (('brow_threshold',.10,.95),('baseline',0.,1.),('frown_baseline',0.,1.),
             ('neutral_geometry',0.,3.),('frown_geometry',0.,3.),('neutral_yaw',-90.,90.),
             ('neutral_pitch',-90.,90.),('neutral_roll',-90.,90.),
-            ('neutral_head_pitch',-180.,180.),('neutral_shoulder_y',0.,1.),
+            ('neutral_shoulder_y',0.,1.),
             ('neutral_shoulder_width',.02,1.),('neutral_face_width',.02,1.),('baseline_noise',0.,1.)):
             value=data.get(key)
-            if isinstance(value,(int,float)) and math.isfinite(value):setattr(result,key,max(lo,min(hi,float(value))))
-        if data.get('learning_mode') in {'computer','paper','mixed'}:result.learning_mode=data['learning_mode']
-        model_profile = data.get('model_profile')
-        if model_profile == 'yolo26_mediapipe':
-            model_profile = DEFAULT_VISION_PROFILE
-        if isinstance(model_profile, str) and model_profile in VISION_PROFILES:
-            result.model_profile = model_profile
+            if type(value) in (int,float) and math.isfinite(value):setattr(result,key,max(lo,min(hi,float(value))))
+        if data.get('learning_mode') in ('computer','paper','mixed'):result.learning_mode=data['learning_mode']
+        # Only read active controls. Retired model choices and separate head calibrations are ignored.
         return result
 
     def as_dict(self):return dict(vars(self))
@@ -343,6 +403,7 @@ class ReminderGate:
     def __init__(self,clock=time.monotonic):
         self.clock=clock;self.snooze_until=0.;self.phone_until=0.;self.care_until=0.;self.head_until=0.;self.sigh_until=0.
         self.confused_until=0.;self.distracted_until=0.
+        self._other_until={}
 
     @property
     def snoozed(self):return self.clock()<self.snooze_until
@@ -360,27 +421,32 @@ class ReminderGate:
     @property
     def distracted_paused(self):return self.clock()<self.distracted_until
 
+    def paused(self,kind):
+        key='head' if kind=='head_down' else kind
+        return (getattr(self,key+'_paused',False) or
+                self.clock()<self._other_until.get(kind,-math.inf))
+
     def apply(self,response,kind):
         now=self.clock()
-        if response=='research' and kind=='phone':self.phone_until=max(self.phone_until,now+300)
-        elif response=='research' and kind=='distracted':self.distracted_until=max(self.distracted_until,now+300)
-        elif response=='thinking' and kind=='care':
-            self.care_until=max(self.care_until,now+600)
-            self.confused_until=max(self.confused_until,now+600)
-        elif response=='thinking' and kind=='confused':
+        if response=='research' and kind in {'phone','distracted'}:
+            self.phone_until=max(self.phone_until,now+300)
+            self.distracted_until=max(self.distracted_until,now+300)
+        elif response=='thinking' and kind in {'care','confused','sigh'}:
             self.confused_until=max(self.confused_until,now+600)
             self.care_until=max(self.care_until,now+600)
-        elif response=='thinking' and kind=='sigh':self.sigh_until=max(self.sigh_until,now+600)
+            self.sigh_until=max(self.sigh_until,now+600)
         elif response=='paper' and kind=='head_down':self.head_until=max(self.head_until,now+600)
         elif response=='snooze':self.snooze_until=max(self.snooze_until,now+600)
         elif response=='false_positive':
-            name={'phone':'phone_until','head_down':'head_until','sigh':'sigh_until',
-                  'confused':'confused_until','distracted':'distracted_until'}.get(kind,'care_until')
-            setattr(self,name,max(getattr(self,name),now+60))
+            name={'phone':'phone_until','head_down':'head_until','sigh':'sigh_until','care':'care_until',
+                  'confused':'confused_until','distracted':'distracted_until'}.get(kind)
+            if name:setattr(self,name,max(getattr(self,name),now+60))
+            else:self._other_until[kind]=max(self._other_until.get(kind,0.),now+60)
 
     def toggle_snooze(self):self.snooze_until=0. if self.snoozed else self.clock()+600
 
     def reset_round(self):
+        self._other_until.clear()
         # 'Looking something up' belongs to the current learning round.
         self.phone_until=0.;self.care_until=0.;self.head_until=0.;self.sigh_until=0.
         self.confused_until=0.;self.distracted_until=0.
@@ -455,26 +521,33 @@ class ReminderPolicy:
             return None
         if not observation.has_primary:
             self.reset_evidence();self._last=now;return None
+        recovered = False
         if self._uncertain_since is not None:
             if now-self._uncertain_since>self.UNCERTAIN_RETENTION:
                 self._phone=_Evidence();self._care=_Evidence()
             else:
                 # Preserve only already measured evidence, not time spent in
                 # uncertainty; keep the old dropout rule for other failures.
-                if self._phone.duration:self._phone.last_seen=now
+                recovered = True
                 if self._care.duration:self._care.last_seen=now
             self._uncertain_since=None;dt=0.
-        phone=s.phone_enabled and not phone_paused and observation.phone_near_hand
+        phone=s.phone_enabled and not phone_paused and observation.phone_in_use is True
         care=s.care_enabled and not care_paused and observation.brow_reliable and (
             observation.brow_active if observation.brow_active is not None else observation.brow_score>=s.brow_threshold)
-        self._phone.update(phone,now,dt);self._care.update(care,now,dt)
+        phone_time, phone_dt = observation.phone_tick(self._phone.last_seen) if phone else (now, dt)
+        if recovered and self._phone.duration:
+            self._phone.last_seen = phone_time
+            phone_dt = 0.
+        if phone_dt is not None:
+            self._phone.update(phone,phone_time,phone_dt)
+        self._care.update(care,now,dt)
         if self.cooldown_remaining(now)>0:return None
         event=None
         # Never act on a stale positive during a detection dropout.
         if care and self._care.duration>=s.care_seconds and self.cooldown_remaining(now,'care')<=0:
             event=FeedbackEvent('care','刚才似乎皱了会儿眉。\n需要我帮你拆解一下问题，还是休息一会？','care')
-        elif phone and self._phone.duration>=s.phone_seconds and self.cooldown_remaining(now,'phone')<=0:
-            event=FeedbackEvent('phone','手机好像在手边停留一会儿啦。\n是在查资料，还是需要我提醒你继续？','remind')
+        elif phone and phone_dt is not None and self._phone.duration>=s.phone_seconds and self.cooldown_remaining(now,'phone')<=0:
+            event=FeedbackEvent('phone','你好像看了一会儿手机。\n是在查资料，还是需要我提醒你继续？','remind')
         if event:
             self._last_reminder=now;self.last_kind=event.kind
             self._last_by_kind[event.kind]=now
@@ -486,12 +559,10 @@ class BrowCalibration:
     """A short neutral-expression baseline, without storing any face images."""
     def __init__(self):
         self.samples=[];self.started=None;self.features=[];self.last=None;self.primary=None
-        self.head_pitches=[];self.head_timestamp=None
         self.shoulder_ys=[];self.shoulder_widths=[];self.face_widths=[];self.body_timestamp=None
 
     def _clear(self):
         self.samples=[];self.features=[];self.started=None
-        self.head_pitches=[];self.head_timestamp=None
         self.shoulder_ys=[];self.shoulder_widths=[];self.face_widths=[];self.body_timestamp=None
 
     def add(self,observation):
@@ -511,10 +582,6 @@ class BrowCalibration:
             fw = observation.primary_features.box.x2 - observation.primary_features.box.x1
             if fw >= 0.02:
                 self.face_widths.append(fw)
-        if (observation.head_pitch is not None and observation.head_timestamp is not None
-                and observation.head_timestamp!=self.head_timestamp):
-            self.head_pitches.append(observation.head_pitch)
-            self.head_timestamp=observation.head_timestamp
         if (len(observation.body_points) > 6
                 and observation.body_points[5][2] >= 0.45 and observation.body_points[6][2] >= 0.45
                 and observation.phone_timestamp != self.body_timestamp):
@@ -530,9 +597,6 @@ class BrowCalibration:
     def median_feature(self,name):
         values=[getattr(f,name) for f in self.features if getattr(f,name,None) is not None]
         return float(statistics.median(values)) if values else None
-
-    def median_head_pitch(self):
-        return float(statistics.median(self.head_pitches)) if len(self.head_pitches)>=3 else None
 
     def median_shoulder_y(self):
         return float(statistics.median(self.shoulder_ys)) if len(self.shoulder_ys)>=2 else None

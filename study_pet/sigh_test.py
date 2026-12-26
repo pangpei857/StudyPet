@@ -7,7 +7,6 @@ from pathlib import Path
 from threading import Event
 
 from PySide6.QtCore import QStandardPaths, Qt, QThread, Signal, Slot
-from PySide6.QtGui import QColor, QFont, QPalette
 from PySide6.QtWidgets import (
     QApplication, QComboBox, QFormLayout, QFrame, QHBoxLayout, QLabel, QPlainTextEdit,
     QProgressBar, QPushButton, QVBoxLayout, QWidget,

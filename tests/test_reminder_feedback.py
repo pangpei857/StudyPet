@@ -10,7 +10,7 @@ from PySide6.QtWidgets import QApplication
 from study_pet.ui import Companion,STYLE
 from study_pet.storage import Store
 from study_pet.history import LOCAL_ZONE
-from study_pet.perception import FeedbackEvent,ReminderGate,ReminderPolicy,VisionSettings,Box,Observation
+from study_pet.perception import FeedbackEvent,ReminderGate,ReminderPolicy,VisionSettings,Box,FaceFeatures,Observation,PhoneAttention
 
 APP=QApplication.instance() or QApplication([])
 APP.setQuitOnLastWindowClosed(False);APP.setStyleSheet(STYLE)
@@ -71,8 +71,10 @@ class ReminderFeedbackTests(unittest.TestCase):
     def test_example_keeps_real_camera_evidence_unchanged(self):
         with patch('study_pet.camera.VisionController.refresh_devices'):self.c.show_camera()
         policy=self.c.camera_panel.policy
+        face,phone=Box(.2,.1,.4,.3),Box(.4,.4,.6,.8)
         for i in range(9):
-            o=Observation(i*.25,(Box(.4,.4,.6,.8),),(tuple((.5,.6) for _ in range(8)),),(Box(.2,.1,.4,.3),))
+            o=Observation(i*.25,(phone,),(tuple((.5,.6) for _ in range(8)),),(face,),
+                face_features=(FaceFeatures(face),),phone_attention=PhoneAttention(i*.25,None,True,'looking',phone))
             policy.update(o,focus_active=True)
         before=policy.phone_duration
         self.assertEqual(before,2.)
@@ -122,9 +124,10 @@ class GateTests(unittest.TestCase):
         now=[1000.];gate=ReminderGate(lambda:now[0]);gate.apply('research','phone')
         policy=ReminderPolicy(VisionSettings(phone_seconds=3,care_seconds=2))
         events=[]
+        face,phone=Box(.2,.1,.4,.3),Box(.4,.4,.6,.8)
         for i in range(13):
-            o=Observation(1000+i*.25,(Box(.4,.4,.6,.8),),(tuple((.5,.6) for _ in range(8)),),
-                (Box(.2,.1,.4,.3),),.8)
+            o=Observation(1000+i*.25,(phone,),(tuple((.5,.6) for _ in range(8)),),
+                (face,),.8,face_features=(FaceFeatures(face),),phone_attention=PhoneAttention(1000+i*.25,None,True,'looking',phone))
             event=policy.update(o,focus_active=True,phone_paused=gate.phone_paused)
             if event:events.append(event.kind)
         self.assertEqual(events,['care']);self.assertEqual(policy.phone_duration,0.)

@@ -5,6 +5,7 @@ import re
 
 from .desk_commands import _number, desk_command
 from .history import LOCAL_ZONE
+from .support_dialogue import support_reply
 
 
 _NUM = r'(?:[0-9]{1,3}|[零一二两三四五六七八九十]{1,3})'
@@ -269,6 +270,8 @@ def respond_offline(
     persona=None,
     tool_executor=None,
     local_command=None,
+    recent=(),
+    selected='',
 ):
     """Handle chat or task-planning locally with zero external API or LLM dependency."""
     now = now or datetime.now(LOCAL_ZONE)
@@ -296,6 +299,10 @@ def respond_offline(
     stats = today_stats or {}
     completed = int(stats.get('completed', 0))
     lower = text.lower()
+
+    reply = support_reply(text, task, recent, selected)
+    if reply:
+        return {'answer': prefix + reply, 'mood': 'care', 'receipts': [], 'plan': None}
 
     # Help / capability guide
     if re.search(r'帮助|怎么用|你能干[嘛什么]|有什么功能|指令|口令|离线模式', text):
@@ -328,30 +335,6 @@ def respond_offline(
             ans += f'\n<<ACTION {{"type":"start_focus","title":"{target_title[:30]}","minutes":10}}>>'
         return {'answer': ans, 'mood': 'care', 'receipts': [], 'plan': None}
 
-    # Stuck / frustrated / anxious / asking for hint
-    if re.search(r'卡住|不会做|好难|太难|看不懂|烦死|崩溃|焦虑|头大|没思路|提示|拆解', text):
-        focus_hint = f'针对「{task}」' if task else '面对眼前这一块'
-        ans = (
-            f'{prefix}先深呼吸一下，卡住很正常{tail} {focus_hint}可以试这三小步：\n'
-            '1. 用一句话写下你**具体卡在哪一行/哪一步**，把大问题缩成一个点；\n'
-            '2. 往前翻 1 页定义或找一道最像的例题，对照它少了哪个条件；\n'
-            '3. 先只攻克这 1 个小点 15 分钟，别去想后面整章的内容。\n'
-            '（如需 AI 逐行讲解题目，可在「模型配置」连本机 Ollama 或填 API Key）'
-        )
-        if state != '进行中' and task:
-            ans += f'\n<<ACTION {{"type":"start_focus","title":"攻克：{task[:24]}","minutes":15}}>>'
-        return {'answer': ans, 'mood': 'care', 'receipts': [], 'plan': None}
-
-    # Distracted / procrastinating
-    if re.search(r'走神|玩手机|刷手机|摸鱼|拖延|静不下心|刷视频|分心', text):
-        start_title = task or '先专注 10 分钟进入状态'
-        ans = (
-            f'{prefix}发现自己走神就已经成功一半啦{tail}\n'
-            '把手机反扣到伸手够不到的地方，不用想着学很久——先只做 **10 分钟**，动起来就不难了。'
-        )
-        if state != '进行中':
-            ans += f'\n<<ACTION {{"type":"start_focus","title":"{start_title[:30]}","minutes":10}}>>'
-        return {'answer': ans, 'mood': 'remind', 'receipts': [], 'plan': None}
 
     # Celebrating / progress
     if re.search(r'搞定|做完了|太棒|开心|考过|通过了|进步|加油|冲呀|冲鸭', text):

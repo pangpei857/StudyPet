@@ -93,7 +93,6 @@ class BugfixRegressionTests(unittest.TestCase):
             def __init__(self):
                 self.busy = False
                 self.started = 0
-                from PySide6.QtCore import QObject, Signal
 
             def start(self, *args, **kwargs):
                 self.busy = True

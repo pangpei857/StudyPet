@@ -4,7 +4,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from PySide6.QtCore import QEvent,QPointF,Qt
+from PySide6.QtCore import QEvent,Qt
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 

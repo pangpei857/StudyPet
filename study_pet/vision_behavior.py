@@ -54,12 +54,6 @@ class BrowSignal:
 
 def head_down(o,settings):
     f=o.primary_features
-    if o.head_model_enabled:
-        if (not o.frame_ok or not o.has_primary or o.head_pitch is None
-                or settings.neutral_head_pitch is None):return None
-        if o.head_yaw is None or abs(o.head_yaw)>75:return None
-        difference=(o.head_pitch-settings.neutral_head_pitch+180.)%360.-180.
-        return difference>=18.
     if (not o.frame_ok or not o.has_primary or f is None or not f.quality_ok or f.pitch is None
         or settings.neutral_pitch is None):return None
     if f.yaw is None or abs(f.yaw)>72:return None
@@ -212,9 +206,13 @@ class BehaviorTracker:
                 previous['duration'] += dt
                 self._close(kind)
         self._track(presence_type,True,now,dt if presence_type in self.segments else 0.,evidence={'reason':reason})
-        phone=o.phone_near_hand if o.has_primary and o.phone_fresh and o.face_fresh else None
+        phone=o.phone_in_use
         care=(o.brow_active if o.brow_active is not None else o.brow_score>=self.settings.brow_threshold) if o.brow_reliable else None
-        self._track('phone',phone,now,dt,self.settings.phone_seconds,{'basis':'手机与手部空间关联，用途未确认'})
+        last_phone = self.segments.get('phone', {}).get('last_positive')
+        phone_time, phone_dt = o.phone_tick(last_phone) if phone else (now, dt)
+        if phone_dt is not None:
+            self._track('phone',phone,phone_time,phone_dt,self.settings.phone_seconds,
+                        {'basis':'视线持续指向手机，用途未确认'})
         self._track('care',care,now,dt,self.settings.care_seconds,{'basis':'持续眉部动作，不推断情绪'})
         self._track('head_down',head_down(o,self.settings),now,dt,self.settings.head_seconds,
             {'basis':'相对于已校准学习姿态的持续低头','mode':self.settings.learning_mode})
@@ -223,6 +221,13 @@ class BehaviorTracker:
     def event_id(self,kind):
         segment=self.segments.get(kind)
         return segment['id'] if segment and segment['confirmed'] else None
+
+    def active_episode(self, kind, now):
+        """A historical segment can remain open briefly after a signal is lost."""
+        segment = self.segments.get(kind)
+        if segment and segment['active'] and 0 <= now - segment['last_positive'] <= 2:
+            return self.event_id(kind)
+        return None
 
     def flush(self):
         self._output=[]
@@ -249,6 +254,8 @@ class VisualCueSnapshot:
     yawn_count_120s: int = 0
     slouch_seconds: float = 0.0
     too_close_seconds: float = 0.0
+    smile_score: float = 0.0
+    smile_seconds: float = 0.0
 
 
 class VisualCueTracker:
@@ -262,6 +269,7 @@ class VisualCueTracker:
     def reset(self):
         self._last = None
         self._primary = None
+        self._smile_seconds = 0.
         self._expr_smooth = None
         self._expr_seconds = 0.0
         self._expr_in_burst = False
@@ -285,6 +293,7 @@ class VisualCueTracker:
         self.latest = VisualCueSnapshot()
 
     def _clear_continuous(self):
+        self._smile_seconds = 0.
         self._expr_smooth = None
         self._expr_seconds = 0.0
         self._expr_in_burst = False
@@ -459,6 +468,8 @@ class VisualCueTracker:
             and abs(f.yaw) <= 72.0 and abs(f.pitch) <= 65.0
             and (s.neutral_yaw is None or abs(f.yaw - s.neutral_yaw) <= 28.0)
         )
+        smile = f.smile_score if pose_near_neutral else 0.
+        self._smile_seconds = self._smile_seconds + dt if smile >= .45 else 0.
         if pose_near_neutral:
             raw_expr = f.confusion_expression
             alpha = 1.0 if self._expr_smooth is None else 1.0 - math.exp(-max(0.0, dt) / 0.35)
@@ -513,6 +524,7 @@ class VisualCueTracker:
         self.latest = VisualCueSnapshot(
             timestamp=now,
             valid_face=pose_near_neutral,
+            smile_score=round(smile, 3), smile_seconds=round(self._smile_seconds, 2),
             expression_score=round(self._expr_smooth or 0.0, 3),
             expression_seconds=round(self._expr_seconds, 2),
             expression_bursts_120s=len(self._expr_bursts),

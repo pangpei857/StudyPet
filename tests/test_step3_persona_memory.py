@@ -70,7 +70,7 @@ class Step3CoreTests(unittest.TestCase):
 
             # Reset style keeps user_name and user_facts
             reloaded.reset_style()
-            self.assertEqual(reloaded.style_preset, 'warm')
+            self.assertEqual(reloaded.style_preset, 'playful')
             self.assertEqual(reloaded.user_name, '阿伟')
             self.assertIn('最近改喝热拿铁', reloaded.data['user_facts'])
 
@@ -181,7 +181,7 @@ class Step3IntegrationTests(unittest.TestCase):
             self.assertEqual(len(receipts), 1)
             self.assertTrue(panel.undo_receipt(receipts[0]))
             self.assertEqual(self.c.persona.user_name, '')
-            self.assertEqual(self.c.persona.style_preset, 'warm')
+            self.assertEqual(self.c.persona.style_preset, 'playful')
 
     def test_silent_background_extractor_learns_facts_style_and_undoes(self):
         with local_model() as (server, base):
@@ -257,7 +257,7 @@ class Step3IntegrationTests(unittest.TestCase):
         self.assertEqual(self.c.persona.user_name, '大卫')
         self.assertEqual(self.c.persona.data['user_facts'], ['做视觉算法', '晚上效率高'])
         mp.reset_style()
-        self.assertEqual(self.c.persona.style_preset, 'warm')
+        self.assertEqual(self.c.persona.style_preset, 'playful')
         self.assertEqual(self.c.persona.user_name, '大卫')
 
 

@@ -196,8 +196,6 @@ class PipelineTests(unittest.TestCase):
 
         frames.next.side_effect = next_frame
         pipeline = ParallelAnalysis(frames, None, detector, stop, Mock(), relock=relock)
-        original_wait = stop.wait
-
         def record_wait(delay):
             seen.append((pipeline.phone_result.primary_id, pipeline.phone_result.primary_person))
             return False

@@ -1,6 +1,5 @@
 """Public upstream test fixtures; kept outside distributed application assets."""
 from pathlib import Path
-import io
 import urllib.request
 import zipfile
 

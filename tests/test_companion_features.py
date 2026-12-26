@@ -92,6 +92,207 @@ class CompanionFeaturesTests(unittest.TestCase):
             self.wall += timedelta(seconds=1)
             self.c.on_tick()
 
+    def test_audio_categories_are_independent_and_disable_capture_together(self):
+        c = self.c
+        with patch('study_pet.audio_sensing.AudioSensing', FakeAudioSensing):
+            c.set_audio_sensing(True)
+            c.begin()
+            c.implicit_cues.observe('cough', self.now)
+            c.set_cue_enabled('audio_laughter_enabled', False)
+            self.assertIn('咳嗽', c.implicit_cues.prompt(self.now))
+            self.assertTrue(c.audio_sensing.update.call_args.kwargs['enabled'])
+            c.set_cue_enabled('audio_sigh_enabled', False)
+            c.set_cue_enabled('audio_sneeze_cough_enabled', False)
+            self.assertFalse(c.audio_sensing.update.call_args.kwargs['enabled'])
+            self.assertFalse(c.implicit_cues.prompt(self.now))
+
+    def test_meeting_before_start_suppresses_completion_and_keeps_report(self):
+        from study_pet.activity_sensing import ActivitySample
+        c = self.c
+        c.activity_sampler = lambda ts: ActivitySample(ts, 'neutral', 'meeting', 10, True)
+        c.set_activity_sensing(True)
+        c.panel.duration.setValue(1)
+        c.pet.dismiss_bubble()
+        c.begin()
+        self.assertIsNone(c.route_vision_event(FeedbackEvent('care', '关怀', 'care')))
+        self.now += 60
+        c.on_tick()
+        self.assertFalse(c.pet.bubble.isVisible())
+        self.assertIsNone(c.session_card)
+        self.assertEqual(len(list(c.summary_service.output_dir.rglob('*.md'))), 1)
+
+    def test_queued_after_chat_rechecks_at_breakpoint(self):
+        from study_pet.activity_sensing import ActivitySample
+        c = self.c
+        c.activity_sampler = lambda ts: ActivitySample(ts, 'neutral', 'b', 5)
+        c.set_activity_sensing(True)
+        c.begin()
+        c._last_chat_session_id, c._last_chat_sent_at = c.session.round_id, self.now
+        self.assertIsNone(c.route_vision_event(FeedbackEvent('care', '关怀', 'care')))
+        self.advance(29)
+        self.assertFalse(c.history.reminders())
+        self.advance()
+        self.assertEqual(len(c.history.reminders()), 1)
+
+    def test_opt_in_research_followup_and_ignore_are_linked_without_text(self):
+        import json
+        c = self.c
+        c.set_research(True)
+        c.memory.set_enabled(True)
+        c.begin()
+        event_id = c.route_vision_event(FeedbackEvent('phone', 'PRIVATE prompt', 'remind'))
+        self.assertTrue(event_id)
+        self.advance(60)
+        data = c.research.path.read_text(encoding='utf8')
+        self.assertNotIn('PRIVATE', data)
+        self.assertNotIn(c.session.task, data)
+        rows = [json.loads(line) for line in data.splitlines()]
+        feedback = [r['feedback'] for r in rows if r['event_id'] == event_id]
+        self.assertIn('ignored_timeout', [row['code'] for row in feedback])
+        self.assertTrue(feedback[-1]['focused_60s'])
+        self.assertFalse(feedback[-1]['chatted_60s'])
+        self.assertEqual(c.memory.recent()[0].response, 'ignored_timeout')
+        c.set_research(False)
+        self.advance()
+        self.assertEqual(c.research.path.read_text(encoding='utf8'), data)
+
+    def test_defer_in_meeting_then_release_and_switch_to_silent(self):
+        from study_pet.activity_sensing import ActivitySample
+        c = self.c
+        c.begin()
+        c.activity_sampler = lambda ts: ActivitySample(ts, 'neutral', 'a', 6, True)
+        c.set_activity_sensing(True)
+        c.set_research(True)
+        c.memory.set_enabled(True)
+        event = FeedbackEvent('phone', '是否在查资料？', 'remind')
+        self.assertIsNone(c.route_vision_event(event))
+        self.assertIn('phone', c.thoughts.pending)
+        self.advance(4)
+        self.assertEqual(c.history.reminders(), [])
+        c.activity_sampler = lambda ts: ActivitySample(ts, 'neutral', 'b', 5)
+        self.advance()
+        reminder, = c.history.reminders()
+        self.assertTrue(c.respond_to_reminder(reminder['id'], 'downgrade_silent'))
+        self.assertFalse(c.pet.bubble.isVisible())
+        self.assertEqual(c.memory.preferences(c.learning_mode())['phone'].delivery_tier, 'ambient_only')
+        self.assertNotIn('查资料', c.research.path.read_text(encoding='utf8'))
+        c.set_delivery('phone', 'bubble')
+        self.assertEqual(c.delivery_tier('phone'), ('bubble', 1.))
+
+    def test_nvv_ambient_then_breakpoint_and_positive_suppression(self):
+        from study_pet.audio_sensing import AudioCueEvent
+        from study_pet.activity_sensing import ActivitySummary
+        from study_pet.vision_behavior import VisualCueSnapshot
+        c = self.c
+        c.begin()
+        c.pet.dismiss_bubble()
+        c.audio_enabled = c.activity_enabled = True
+        c.activity_tracker.latest = ActivitySummary(self.now, actively_typing=True)
+        c.receive_sigh(AudioCueEvent('sneeze', self.now, .88))
+        self.assertEqual(c.pet.canvas.offering, 'offer_tissue')
+        self.assertFalse(c.pet.bubble.isVisible())
+        self.now += 5
+        c.activity_tracker.latest = ActivitySummary(self.now, natural_breakpoint=True)
+        c.drain_thoughts()
+        self.assertEqual(c.pet.bubble.reminder_kind, 'sneeze')
+        c.receive_visual_cues(VisualCueSnapshot(self.now, valid_face=True, smile_score=.8, smile_seconds=.6))
+        c.receive_sigh(AudioCueEvent('laughter', self.now, .9))
+        self.assertIn('笑声', c.chat_context()['implicit_cues'])
+        c.coach.configure(global_cooldown_seconds=0)
+        self.assertIsNone(c.route_vision_event(FeedbackEvent('care','提醒','care')))
+        self.assertEqual(len(c.history.reminders()), 1)
+        c.set_cue_enabled('audio_laughter_enabled',False)
+        self.assertFalse(c.store.get('audio_laughter_enabled'))
+        self.assertNotIn('笑声',c.chat_context()['implicit_cues'])
+        self.assertIn('喷嚏',c.chat_context()['implicit_cues'])
+        c.audio_enabled = False
+
+    def test_cough_pair_expires_before_late_breakpoint(self):
+        from study_pet.audio_sensing import AudioCueEvent
+        from study_pet.activity_sensing import ActivitySummary
+        c = self.c
+        c.begin()
+        c.audio_enabled = c.activity_enabled = True
+        c.receive_sigh(AudioCueEvent('cough',self.now,.9))
+        self.assertNotIn('cough', c.thoughts.pending)
+        self.now += 20
+        c.receive_sigh(AudioCueEvent('cough',self.now,.9))
+        self.assertEqual(c.pet.canvas.offering, 'offer_water')
+        self.now += 21
+        c.activity_tracker.latest = ActivitySummary(self.now, natural_breakpoint=True)
+        c.drain_thoughts()
+        self.assertEqual(c.history.reminders(), [])
+        c.audio_enabled = False
+
+    def test_card_threshold_and_completion(self):
+        self.c.begin()
+        self.now+=119
+        self.c.stop()
+        self.assertIsNone(self.c.session_card)
+        self.c.begin()
+        self.now+=120
+        self.c.stop()
+        self.assertIsNotNone(self.c.session_card)
+        self.c.session_card.skip.click()
+        self.assertIsNone(self.c.session_card)
+        self.c.panel.duration.setValue(1)
+        self.c.begin()
+        self.now+=60
+        self.c.on_tick()
+        self.assertIsNotNone(self.c.session_card)
+        self.c.session_card.skip.click()
+
+    def test_presets_and_rules_are_effective_immediately(self):
+        from study_pet.activity_sensing import ActivitySummary
+        c=self.c
+        c.show_companion_settings()
+        for preset,mode,style in [('quiet','quiet','calm'),('coach','balanced','playful'),
+                                  ('buddy','supportive','playful'),('efficiency','balanced','concise')]:
+            c.set_role_preset(preset)
+            self.assertEqual((c.care_mode,c.persona.style_preset),(mode,style))
+            self.assertEqual(c.store.get('role_preset'),preset)
+        c.begin()
+        c.activity_enabled=True
+        c.activity_tracker.latest=ActivitySummary(self.now,actively_typing=True)
+        c.route_vision_event(FeedbackEvent('phone','提醒','care'))
+        self.assertFalse(c.thoughts.pending)
+        c.set_role_preset('coach')
+        c.route_vision_event(FeedbackEvent('phone','提醒','care'))
+        self.assertIn('phone',c.thoughts.pending)
+        c.select_privacy('ollama')
+        panel=c.ensure_chat_panel()
+        self.assertTrue(panel.has_model_ready())
+        self.assertEqual(panel.config.base_url,'http://127.0.0.1:11434/v1')
+        c.select_privacy('rules')
+        self.assertFalse(panel.has_model_ready())
+        with patch.object(panel.client,'start') as start:
+            panel.send_text('你好', from_quick=True)
+            start.assert_not_called()
+        self.assertFalse(c.summary_service.request_ai('session',c.session.round_id,consent=True))
+        self.assertFalse(c.memory_extractor.observe_turn('turn','请记住我叫小K','收到'))
+        c.select_privacy('deepseek')
+        self.assertEqual(panel.config.base_url,'https://api.deepseek.com')
+
+    def test_water_never_interrupts_typing_or_meeting(self):
+        from study_pet.activity_sensing import ActivitySummary
+        c=self.c
+        c.begin()
+        c.pet.dismiss_bubble()
+        c.activity_enabled=True
+        c.activity_tracker.latest=ActivitySummary(self.now,actively_typing=True)
+        c.hydration.elapsed=45*60
+        c.update_water()
+        self.assertFalse(c.pet.bubble.isVisible())
+        self.assertEqual(c.pet.canvas.offering,'offer_water')
+        self.assertIn('hydrate',c.thoughts.pending)
+        self.now+=4
+        c.activity_tracker.latest=ActivitySummary(self.now,in_meeting=True,natural_breakpoint=True)
+        c.drain_thoughts()
+        self.assertEqual(c.history.reminders(),[])
+        c.activity_tracker.latest=ActivitySummary(self.now,natural_breakpoint=True)
+        c.drain_thoughts()
+        self.assertEqual(c.pet.bubble.reminder_kind,'hydrate')
+
     def test_new_profile_defaults_to_active_support(self):
         self.assertEqual(self.c.care_mode, 'supportive')
 

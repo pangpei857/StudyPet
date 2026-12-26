@@ -1,0 +1,898 @@
+{
+  "kind": "synthetic_engineering_replay",
+  "unit": "seconds from start of trace",
+  "scenarios": [
+    {
+      "scene": "typing",
+      "description": "持续输入，期间收到普通候选",
+      "window": null,
+      "target": "",
+      "workspace_before": {
+        "observed": [],
+        "verdict": "静默正确",
+        "decisions": [
+          {
+            "second": 10.0,
+            "kind": "care",
+            "action": "A0",
+            "queued": true,
+            "reason": "",
+            "strategy": ""
+          },
+          {
+            "second": 25.0,
+            "kind": "care",
+            "action": "A0",
+            "queued": false,
+            "reason": "expired",
+            "strategy": ""
+          }
+        ]
+      },
+      "adaptive": {
+        "observed": [],
+        "verdict": "静默正确",
+        "decisions": [
+          {
+            "second": 10.0,
+            "kind": "care",
+            "action": "A0",
+            "queued": true,
+            "reason": "flow",
+            "strategy": "hint"
+          },
+          {
+            "second": 25.0,
+            "kind": "care",
+            "action": "A0",
+            "queued": false,
+            "reason": "expired",
+            "strategy": ""
+          }
+        ]
+      }
+    },
+    {
+      "scene": "reading",
+      "description": "安静阅读，只有停留时长",
+      "window": null,
+      "target": "",
+      "workspace_before": {
+        "observed": [],
+        "verdict": "静默正确",
+        "decisions": []
+      },
+      "adaptive": {
+        "observed": [],
+        "verdict": "静默正确",
+        "decisions": []
+      }
+    },
+    {
+      "scene": "reference",
+      "description": "文献和笔记往返切换",
+      "window": null,
+      "target": "",
+      "workspace_before": {
+        "observed": [
+          [
+            35.0,
+            "care"
+          ]
+        ],
+        "verdict": "误打扰",
+        "decisions": [
+          {
+            "second": 35.0,
+            "kind": "care",
+            "action": "A2",
+            "queued": false,
+            "reason": "",
+            "strategy": ""
+          },
+          {
+            "second": 55.0,
+            "kind": "care",
+            "action": "A0",
+            "queued": false,
+            "reason": "",
+            "strategy": ""
+          }
+        ]
+      },
+      "adaptive": {
+        "observed": [],
+        "verdict": "静默正确",
+        "decisions": [
+          {
+            "second": 35.0,
+            "kind": "care",
+            "action": "A0",
+            "queued": true,
+            "reason": "reference",
+            "strategy": "hint"
+          }
+        ]
+      }
+    },
+    {
+      "scene": "meeting",
+      "description": "会议持续到候选过期之后",
+      "window": null,
+      "target": "",
+      "workspace_before": {
+        "observed": [],
+        "verdict": "静默正确",
+        "decisions": [
+          {
+            "second": 6.0,
+            "kind": "care",
+            "action": "A0",
+            "queued": true,
+            "reason": "",
+            "strategy": ""
+          },
+          {
+            "second": 66.0,
+            "kind": "care",
+            "action": "A0",
+            "queued": false,
+            "reason": "expired",
+            "strategy": ""
+          }
+        ]
+      },
+      "adaptive": {
+        "observed": [],
+        "verdict": "静默正确",
+        "decisions": [
+          {
+            "second": 6.0,
+            "kind": "care",
+            "action": "A0",
+            "queued": true,
+            "reason": "meeting",
+            "strategy": "hint"
+          },
+          {
+            "second": 66.0,
+            "kind": "care",
+            "action": "A0",
+            "queued": false,
+            "reason": "expired",
+            "strategy": ""
+          }
+        ]
+      }
+    },
+    {
+      "scene": "thinking",
+      "description": "静读初期有两个姿势和表情线索",
+      "window": null,
+      "target": "",
+      "workspace_before": {
+        "observed": [
+          [
+            3.0,
+            "confused"
+          ]
+        ],
+        "verdict": "误打扰",
+        "decisions": [
+          {
+            "second": 3.0,
+            "kind": "confused",
+            "action": "A2",
+            "queued": false,
+            "reason": "",
+            "strategy": ""
+          }
+        ]
+      },
+      "adaptive": {
+        "observed": [],
+        "verdict": "静默正确",
+        "decisions": [
+          {
+            "second": 3.0,
+            "kind": "confused",
+            "action": "A0",
+            "queued": true,
+            "reason": "thinking",
+            "strategy": "hint"
+          }
+        ]
+      }
+    },
+    {
+      "scene": "returned",
+      "description": "休闲窗口切回学习后才停笔",
+      "window": null,
+      "target": "",
+      "workspace_before": {
+        "observed": [
+          [
+            24.0,
+            "distracted"
+          ]
+        ],
+        "verdict": "误打扰",
+        "decisions": [
+          {
+            "second": 20.0,
+            "kind": "distracted",
+            "action": "A0",
+            "queued": true,
+            "reason": "",
+            "strategy": ""
+          },
+          {
+            "second": 24.0,
+            "kind": "distracted",
+            "action": "A2",
+            "queued": false,
+            "reason": "",
+            "strategy": ""
+          }
+        ]
+      },
+      "adaptive": {
+        "observed": [],
+        "verdict": "静默正确",
+        "decisions": [
+          {
+            "second": 20.0,
+            "kind": "distracted",
+            "action": "A0",
+            "queued": true,
+            "reason": "flow",
+            "strategy": "refocus"
+          },
+          {
+            "second": 24.0,
+            "kind": "distracted",
+            "action": "A0",
+            "queued": false,
+            "reason": "recovered",
+            "strategy": ""
+          }
+        ]
+      }
+    },
+    {
+      "scene": "put_down",
+      "description": "放下手机后才停笔，行为记录关",
+      "window": null,
+      "target": "",
+      "workspace_before": {
+        "observed": [
+          [
+            8.0,
+            "phone"
+          ]
+        ],
+        "verdict": "误打扰",
+        "decisions": [
+          {
+            "second": 3.25,
+            "kind": "phone",
+            "action": "A0",
+            "queued": true,
+            "reason": "",
+            "strategy": ""
+          },
+          {
+            "second": 8.0,
+            "kind": "phone",
+            "action": "A2",
+            "queued": false,
+            "reason": "",
+            "strategy": ""
+          }
+        ]
+      },
+      "adaptive": {
+        "observed": [],
+        "verdict": "静默正确",
+        "decisions": [
+          {
+            "second": 3.25,
+            "kind": "phone",
+            "action": "A0",
+            "queued": true,
+            "reason": "flow",
+            "strategy": "refocus"
+          },
+          {
+            "second": 6.25,
+            "kind": "phone",
+            "action": "A0",
+            "queued": false,
+            "reason": "recovered",
+            "strategy": ""
+          }
+        ]
+      }
+    },
+    {
+      "scene": "positive",
+      "description": "等待中出现新的正向线索",
+      "window": null,
+      "target": "",
+      "workspace_before": {
+        "observed": [
+          [
+            15.0,
+            "care"
+          ]
+        ],
+        "verdict": "误打扰",
+        "decisions": [
+          {
+            "second": 1.0,
+            "kind": "care",
+            "action": "A0",
+            "queued": true,
+            "reason": "",
+            "strategy": ""
+          },
+          {
+            "second": 15.0,
+            "kind": "care",
+            "action": "A2",
+            "queued": false,
+            "reason": "",
+            "strategy": ""
+          }
+        ]
+      },
+      "adaptive": {
+        "observed": [],
+        "verdict": "静默正确",
+        "decisions": [
+          {
+            "second": 1.0,
+            "kind": "care",
+            "action": "A0",
+            "queued": true,
+            "reason": "flow",
+            "strategy": "hint"
+          },
+          {
+            "second": 3.0,
+            "kind": "care",
+            "action": "A0",
+            "queued": false,
+            "reason": "positive_cue",
+            "strategy": ""
+          }
+        ]
+      }
+    },
+    {
+      "scene": "ending",
+      "description": "本轮最后几秒出现普通候选",
+      "window": null,
+      "target": "",
+      "workspace_before": {
+        "observed": [
+          [
+            54.0,
+            "care"
+          ]
+        ],
+        "verdict": "误打扰",
+        "decisions": [
+          {
+            "second": 54.0,
+            "kind": "care",
+            "action": "A2",
+            "queued": false,
+            "reason": "",
+            "strategy": ""
+          }
+        ]
+      },
+      "adaptive": {
+        "observed": [],
+        "verdict": "静默正确",
+        "decisions": [
+          {
+            "second": 54.0,
+            "kind": "care",
+            "action": "A0",
+            "queued": false,
+            "reason": "round_end",
+            "strategy": "check"
+          }
+        ]
+      }
+    },
+    {
+      "scene": "continued",
+      "description": "手机线索持续到停笔，行为记录关",
+      "window": [
+        8,
+        12
+      ],
+      "target": "phone",
+      "workspace_before": {
+        "observed": [
+          [
+            8.0,
+            "phone"
+          ]
+        ],
+        "verdict": "窗口内一次",
+        "decisions": [
+          {
+            "second": 3.25,
+            "kind": "phone",
+            "action": "A0",
+            "queued": true,
+            "reason": "",
+            "strategy": ""
+          },
+          {
+            "second": 8.0,
+            "kind": "phone",
+            "action": "A2",
+            "queued": false,
+            "reason": "",
+            "strategy": ""
+          }
+        ]
+      },
+      "adaptive": {
+        "observed": [
+          [
+            8.0,
+            "phone"
+          ]
+        ],
+        "verdict": "窗口内一次",
+        "decisions": [
+          {
+            "second": 3.25,
+            "kind": "phone",
+            "action": "A0",
+            "queued": true,
+            "reason": "flow",
+            "strategy": "refocus"
+          },
+          {
+            "second": 8.0,
+            "kind": "phone",
+            "action": "A2",
+            "queued": false,
+            "reason": "useful_window",
+            "strategy": "refocus"
+          }
+        ]
+      }
+    },
+    {
+      "scene": "entertainment",
+      "description": "休闲窗口持续停留且没有输入",
+      "window": [
+        18,
+        27
+      ],
+      "target": "distracted",
+      "workspace_before": {
+        "observed": [
+          [
+            20.0,
+            "distracted"
+          ]
+        ],
+        "verdict": "窗口内一次",
+        "decisions": [
+          {
+            "second": 20.0,
+            "kind": "distracted",
+            "action": "A2",
+            "queued": false,
+            "reason": "",
+            "strategy": ""
+          },
+          {
+            "second": 40.0,
+            "kind": "distracted",
+            "action": "A0",
+            "queued": false,
+            "reason": "",
+            "strategy": ""
+          }
+        ]
+      },
+      "adaptive": {
+        "observed": [
+          [
+            20.0,
+            "distracted"
+          ]
+        ],
+        "verdict": "窗口内一次",
+        "decisions": [
+          {
+            "second": 20.0,
+            "kind": "distracted",
+            "action": "A3",
+            "queued": false,
+            "reason": "useful_window",
+            "strategy": "refocus"
+          }
+        ]
+      }
+    },
+    {
+      "scene": "stuck",
+      "description": "停笔后两类较强线索持续出现",
+      "window": [
+        18,
+        23
+      ],
+      "target": "confused",
+      "workspace_before": {
+        "observed": [
+          [
+            20.0,
+            "confused"
+          ]
+        ],
+        "verdict": "窗口内一次",
+        "decisions": [
+          {
+            "second": 20.0,
+            "kind": "confused",
+            "action": "A2",
+            "queued": false,
+            "reason": "",
+            "strategy": ""
+          }
+        ]
+      },
+      "adaptive": {
+        "observed": [
+          [
+            20.0,
+            "confused"
+          ]
+        ],
+        "verdict": "窗口内一次",
+        "decisions": [
+          {
+            "second": 20.0,
+            "kind": "confused",
+            "action": "A3",
+            "queued": false,
+            "reason": "useful_window",
+            "strategy": "hint"
+          }
+        ]
+      }
+    },
+    {
+      "scene": "chat",
+      "description": "刚聊完，等交谈保护期结束",
+      "window": [
+        30,
+        33
+      ],
+      "target": "care",
+      "workspace_before": {
+        "observed": [
+          [
+            30.0,
+            "care"
+          ]
+        ],
+        "verdict": "窗口内一次",
+        "decisions": [
+          {
+            "second": 1.0,
+            "kind": "care",
+            "action": "A0",
+            "queued": true,
+            "reason": "",
+            "strategy": ""
+          },
+          {
+            "second": 30.0,
+            "kind": "care",
+            "action": "A2",
+            "queued": false,
+            "reason": "",
+            "strategy": ""
+          }
+        ]
+      },
+      "adaptive": {
+        "observed": [
+          [
+            30.0,
+            "care"
+          ]
+        ],
+        "verdict": "窗口内一次",
+        "decisions": [
+          {
+            "second": 1.0,
+            "kind": "care",
+            "action": "A0",
+            "queued": true,
+            "reason": "occupied",
+            "strategy": "hint"
+          },
+          {
+            "second": 30.0,
+            "kind": "care",
+            "action": "A2",
+            "queued": false,
+            "reason": "useful_window",
+            "strategy": "hint"
+          }
+        ]
+      }
+    },
+    {
+      "scene": "competition",
+      "description": "两条不同优先度候选争用同一空隙",
+      "window": [
+        8,
+        12
+      ],
+      "target": "phone",
+      "workspace_before": {
+        "observed": [
+          [
+            8.0,
+            "phone"
+          ]
+        ],
+        "verdict": "窗口内一次",
+        "decisions": [
+          {
+            "second": 4.0,
+            "kind": "care",
+            "action": "A0",
+            "queued": true,
+            "reason": "",
+            "strategy": ""
+          },
+          {
+            "second": 5.0,
+            "kind": "phone",
+            "action": "A0",
+            "queued": true,
+            "reason": "",
+            "strategy": ""
+          },
+          {
+            "second": 8.0,
+            "kind": "phone",
+            "action": "A2",
+            "queued": false,
+            "reason": "",
+            "strategy": ""
+          },
+          {
+            "second": 9.0,
+            "kind": "care",
+            "action": "A0",
+            "queued": false,
+            "reason": "cooldown",
+            "strategy": ""
+          }
+        ]
+      },
+      "adaptive": {
+        "observed": [
+          [
+            8.0,
+            "phone"
+          ]
+        ],
+        "verdict": "窗口内一次",
+        "decisions": [
+          {
+            "second": 4.0,
+            "kind": "care",
+            "action": "A0",
+            "queued": true,
+            "reason": "flow",
+            "strategy": "hint"
+          },
+          {
+            "second": 5.0,
+            "kind": "phone",
+            "action": "A0",
+            "queued": true,
+            "reason": "flow",
+            "strategy": "refocus"
+          },
+          {
+            "second": 8.0,
+            "kind": "phone",
+            "action": "A2",
+            "queued": false,
+            "reason": "useful_window",
+            "strategy": "refocus"
+          },
+          {
+            "second": 8.0,
+            "kind": "care",
+            "action": "A0",
+            "queued": false,
+            "reason": "superseded",
+            "strategy": ""
+          }
+        ]
+      }
+    },
+    {
+      "scene": "break",
+      "description": "休息已到点，连续输入后出现空隙",
+      "window": [
+        86,
+        91
+      ],
+      "target": "break_due",
+      "workspace_before": {
+        "observed": [],
+        "verdict": "漏掉",
+        "decisions": [
+          {
+            "second": 60.0,
+            "kind": "break_due",
+            "action": "A0",
+            "queued": true,
+            "reason": "",
+            "strategy": ""
+          },
+          {
+            "second": 75.0,
+            "kind": "break_due",
+            "action": "A0",
+            "queued": false,
+            "reason": "expired",
+            "strategy": ""
+          }
+        ]
+      },
+      "adaptive": {
+        "observed": [
+          [
+            86.0,
+            "break_due"
+          ]
+        ],
+        "verdict": "窗口内一次",
+        "decisions": [
+          {
+            "second": 60.0,
+            "kind": "break_due",
+            "action": "A0",
+            "queued": true,
+            "reason": "flow",
+            "strategy": "rest"
+          },
+          {
+            "second": 86.0,
+            "kind": "break_due",
+            "action": "A2",
+            "queued": false,
+            "reason": "due",
+            "strategy": "rest"
+          }
+        ]
+      }
+    },
+    {
+      "scene": "short_gaps",
+      "description": "本轮以往停顿均约 4 秒，这次多等一秒",
+      "window": [
+        134,
+        135
+      ],
+      "target": "care",
+      "workspace_before": {
+        "observed": [
+          [
+            133.0,
+            "care"
+          ]
+        ],
+        "verdict": "过早",
+        "decisions": [
+          {
+            "second": 133.0,
+            "kind": "care",
+            "action": "A2",
+            "queued": false,
+            "reason": "",
+            "strategy": ""
+          }
+        ]
+      },
+      "adaptive": {
+        "observed": [
+          [
+            134.0,
+            "care"
+          ]
+        ],
+        "verdict": "窗口内一次",
+        "decisions": [
+          {
+            "second": 133.0,
+            "kind": "care",
+            "action": "A0",
+            "queued": true,
+            "reason": "short_pause",
+            "strategy": "hint"
+          },
+          {
+            "second": 134.0,
+            "kind": "care",
+            "action": "A2",
+            "queued": false,
+            "reason": "useful_window",
+            "strategy": "hint"
+          }
+        ]
+      }
+    },
+    {
+      "scene": "long_gaps",
+      "description": "本轮以往停顿均约 9 秒，这次正常邀请",
+      "window": [
+        163,
+        164
+      ],
+      "target": "care",
+      "workspace_before": {
+        "observed": [
+          [
+            163.0,
+            "care"
+          ]
+        ],
+        "verdict": "窗口内一次",
+        "decisions": [
+          {
+            "second": 163.0,
+            "kind": "care",
+            "action": "A2",
+            "queued": false,
+            "reason": "",
+            "strategy": ""
+          }
+        ]
+      },
+      "adaptive": {
+        "observed": [
+          [
+            163.0,
+            "care"
+          ]
+        ],
+        "verdict": "窗口内一次",
+        "decisions": [
+          {
+            "second": 163.0,
+            "kind": "care",
+            "action": "A3",
+            "queued": false,
+            "reason": "useful_window",
+            "strategy": "hint"
+          }
+        ]
+      }
+    }
+  ],
+  "runner": "tools/replay_support.py",
+  "runner_sha256": "0c89da473c5fa77e9a87b9992bbfdd7df5c594e8f0dd18ada0b5e10fed95bd98",
+  "hash_line_endings": "LF"
+}

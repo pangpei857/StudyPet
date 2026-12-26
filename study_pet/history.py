@@ -13,20 +13,22 @@ LOCAL_ZONE=timezone(timedelta(hours=8))
 FINAL_STATES={'completed','stopped','exited','replaced','interrupted'}
 STATE_LABELS={'running':'进行中','paused':'已暂停','completed':'已完成','stopped':'提前结束',
               'exited':'退出时结束','replaced':'切换任务','interrupted':'意外中断'}
-RESPONSE_LABELS={'research':'我在查资料','false_positive':'这次识别错了','snooze':'稍后提醒',
+RESPONSE_LABELS={'helpful':'有帮助','downgrade_silent':'改无声小动作','ignored_timeout':'未回应','research':'我在查资料','false_positive':'这次识别错了','snooze':'稍后提醒',
     'rest_now':'现在休息','later':'再学10分钟','dismiss':'知道了','help':'帮我拆解',
-    'thinking':'我在思考','paper':'我在看书写字','talk':'想聊一聊'}
-KIND_LABELS={'phone':'手机提醒','care':'眉部关怀','head_down':'低头关怀','break_due':'休息关怀',
+    'thinking':'我在思考','paper':'我在看书写字','talk':'想聊一聊','refocus':'回到目标'}
+KIND_LABELS={'hydrate':'喝水提醒','sneeze':'喷嚏关怀','cough':'咳嗽关怀','phone':'手机提醒','care':'眉部关怀','head_down':'低头关怀','break_due':'休息关怀',
     'sigh':'声音关怀','confused':'困惑关怀','distracted':'分心提醒'}
 BEHAVIOR_LABELS={'presence':'在位','away':'离位','unknown':'无法判断','phone':'疑似手机使用',
     'care':'持续眉部动作','head_down':'持续低头','confused':'疑似卡壳困惑','distracted':'疑似注意力分散'}
 
 
 def response_allowed(kind,response):
+    if response=='downgrade_silent':return kind in KIND_LABELS
+    if kind in {'sneeze','cough','hydrate'}:return response in {'false_positive','snooze','helpful'}
     if kind=='break_due':return response in {'rest_now','later','dismiss'}
     if response in {'false_positive','snooze'}:return kind in {'phone','care','head_down','sigh','confused','distracted'}
-    if kind=='phone':return response=='research'
-    if kind=='distracted':return response in {'research','rest_now'}
+    if kind=='phone':return response in {'research','refocus'}
+    if kind=='distracted':return response in {'research','rest_now','refocus'}
     if kind=='head_down':return response=='paper'
     return kind in {'care','sigh','confused'} and response in {'help','thinking','talk'}
 
@@ -108,6 +110,11 @@ class HistoryStore:
         CREATE TABLE IF NOT EXISTS summary_notes(
           scope TEXT NOT NULL,target TEXT NOT NULL,note TEXT NOT NULL,PRIMARY KEY(scope,target));
         ''')
+        session_columns={r[1] for r in conn.execute('PRAGMA table_info(sessions)')}
+        if 'self_tag' not in session_columns:
+            conn.execute("ALTER TABLE sessions ADD COLUMN self_tag TEXT NOT NULL DEFAULT ''")
+        if 'learning_mode' not in session_columns:
+            conn.execute("ALTER TABLE sessions ADD COLUMN learning_mode TEXT NOT NULL DEFAULT 'mixed'")
         columns={r[1] for r in conn.execute('PRAGMA table_info(reminders)')}
         if 'behavior_id' not in columns:
             conn.execute('ALTER TABLE reminders ADD COLUMN behavior_id TEXT')
@@ -323,6 +330,22 @@ class HistoryStore:
     def session_day_seconds(self,session_id,day):
         return self._run(lambda c:float(r[0]) if (r:=c.execute('SELECT seconds FROM session_days WHERE session_id=? AND day=?',
             (session_id,day)).fetchone()) else 0.,0.)
+
+    def set_session_mode(self, target, mode):
+        if mode in {'computer','mixed','paper'}:
+            self._run(lambda c:c.execute('UPDATE sessions SET learning_mode=? WHERE id=?',
+                                         (mode,target)),write=True)
+
+    def save_assessment(self, target, tag, note):
+        if tag not in {'', '推进顺利', '有卡点待续', '有点累了'}:
+            return False
+        def save(c):
+            if c.execute("UPDATE sessions SET self_tag=? WHERE id=? AND kind='focus'", (tag,target)).rowcount != 1:
+                return False
+            c.execute("INSERT INTO summary_notes VALUES('session',?,?) ON CONFLICT(scope,target) "
+                      "DO UPDATE SET note=excluded.note", (target,str(note).strip()[:2000]))
+            return True
+        return self._run(save,False,write=True)
 
     def save_note(self,scope,target,note):
         if scope not in {'session','day'}:raise ValueError('Unknown summary scope')

@@ -1,11 +1,20 @@
-param([switch]$Release)
+﻿param([switch]$Release, [switch]$BetaPortable)
 $ErrorActionPreference = 'Stop'
 Set-Location -LiteralPath $PSScriptRoot
 $petPython = Join-Path $PSScriptRoot '.venv/Scripts/python.exe'
 if (-not (Test-Path -LiteralPath $petPython)) { throw 'Create .venv and install requirements-dev.txt first.' }
-& $petPython -m PyInstaller --noconfirm --distpath dist-current --workpath build-current Momo.spec
+$dist = if ($BetaPortable) { 'release/v2.0' } else { 'dist-current' }
+$work = if ($BetaPortable) { 'tmp/momo-v2-pyinstaller' } else { 'build-current' }
+if ($Release -and $BetaPortable) { throw 'Choose Release or BetaPortable.' }
+& $petPython -m PyInstaller --noconfirm --distpath $dist --workpath $work Momo.spec
 if ($LASTEXITCODE -ne 0) { throw 'Packaging failed.' }
-Write-Output 'Ready: dist-current/Momo/Momo.exe.'
+Write-Output "Ready: $dist/Momo/Momo.exe."
+if ($BetaPortable) {
+    Copy-Item -LiteralPath 'docs/公测上手与隐私说明.md' -Destination "$dist/Momo"
+    # zipfile sets the UTF-8 filename flag for the Chinese quick-start guide.
+    & $petPython -m zipfile -c "$dist/MomoStudyPet-v2.0-Portable-win64.zip" "$dist/Momo"
+    if ($LASTEXITCODE -ne 0) { throw 'Portable ZIP creation failed.' }
+}
 if ($Release) {
     $compiler = @((Get-Command ISCC.exe -ErrorAction SilentlyContinue).Source,
         "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe",

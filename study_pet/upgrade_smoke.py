@@ -13,11 +13,14 @@ def run(c,preview=None):
     from PySide6.QtTest import QTest
     import numpy as np
     import sounddevice
-    from .audio_sensing import LiveSighDetector
+    from .audio_sensing import LiveSighDetector, YAMNet
     from .focus import Status
     from .history import utc_now,stamp,local_day
     from .perception import FeedbackEvent
     assert sounddevice.InputStream
+    # Import only. No microphone, dictation model download, or transcription.
+    import sherpa_onnx
+    assert callable(sherpa_onnx.OfflineRecognizer.from_sense_voice)
     detector=LiveSighDetector()
     try:
         silence = np.zeros(round(16000 * detector.model.window_seconds), dtype=np.float32)
@@ -27,6 +30,13 @@ def run(c,preview=None):
         else:
             assert scores.get('Silence', 0) > .5
     finally:detector.model.close()
+    if detector.surround:
+        fallback = YAMNet()
+        try:
+            scores = fallback.scores(np.zeros(16000, dtype=np.float32), 16000)
+            assert scores.get('Silence', 0) > .5
+        finally:
+            fallback.close()
     c.timer.stop();mono=[1000.];wall=[utc_now()]
     c.session.clock=lambda:mono[0];c.session.wall_clock=lambda:wall[0]
     c.history.clock=lambda:wall[0];c.reminder_gate.clock=lambda:mono[0]
@@ -79,10 +89,68 @@ def run(c,preview=None):
         with patch('study_pet.camera.VisionController.refresh_devices'):c.show_camera()
         QTest.qWait(80)
         assert c.camera_panel.grab().save(str(path.with_name(path.stem+'-camera.png')))
+    check_adaptive_support(c,advance,preview)
+    if preview:
         path.with_suffix('.json').write_text(json.dumps({'passed':True,'study_seconds':70,
             'rest_seconds':300,'original_round_restored':True,'behavior_feedback_linked':True,
             'dialogue_linked':True,'local_summary_saved':True,'camera_started':False,
             'network_called':False,'offline_audio_model':True,'memory_rest_outcome':True,
+            'adaptive_support':True,'feedback_changes_next_method':True,'timing_review_saved':True,
             'observations':'synthetic; does not measure camera or microphone accuracy'},
             ensure_ascii=False,indent=2),encoding='utf-8')
     print('PASS: proactive rest, task recovery, support memory, study summaries and offline audio model; no live sensors or network',flush=True)
+
+
+def check_adaptive_support(c, advance, preview):
+    """Exercise the shipped UI and schema, including giving the learner control."""
+    from PySide6.QtTest import QTest
+    from .activity_sensing import ActivitySample
+    from .perception import FeedbackEvent
+
+    c.select_privacy('rules')
+    c.memory.clock = c.history.clock
+    c.set_research(True)
+    c.coach.configure(interval_minutes=60, global_cooldown_seconds=0, kind_cooldown_seconds=0)
+    c.panel.task.setText('精读论文的方法部分')
+    c.panel.duration.setValue(25)
+    state = dict(idle_seconds=.1)
+    c.activity_sampler = lambda ts: ActivitySample(ts, 'study', 'paper', **state)
+    c.set_activity_sensing(True)
+    c.begin()
+    cue = FeedbackEvent('care', 'synthetic candidate', 'care')
+    assert c.route_vision_event(cue) is None and 'care' in c.thoughts.pending
+    state['idle_seconds'] = 5
+    advance(1)
+    key = c.pet.bubble.reminder_id
+    assert key and c.pet.bubble.reminder_kind=='care'
+    with patch('study_pet.chat_network.ChatClient.start') as network:
+        c.pet.bubble.action_buttons['help'].click()
+        card = c.chat_panel.support_card
+        assert card.isVisible() and '证据' in card.step.text()
+        if preview:
+            QTest.qWait(60)
+            path = Path(preview)
+            assert c.panel.grab().save(str(path.with_name(path.stem+'-support.png')))
+        card.alternate.click()
+        assert card.method=='check'
+        card.useful.click()
+        network.assert_not_called()
+    saved = next(row for row in c.memory.recent() if row.reminder_id==key)
+    assert saved.ratings == {'hint':'unhelpful', 'check':'helpful'}
+    c.panel.hide()
+    advance(120)
+    c.stop()
+    review = c.session_card
+    assert review and review.timing.isVisible() and not review.timing.currentData()
+    review.timing.setCurrentIndex(review.timing.findData('right'))
+    review.save.click()
+    rated = next(row for row in c.memory.recent() if row.reminder_id==key)
+    assert rated.timing=='right' and rated.ratings==saved.ratings
+    c.begin()
+    assert c.route_vision_event(cue)
+    assert '自检' in c.pet.bubble.action_buttons['help'].text()
+    rows = [json.loads(line) for line in c.research.path.read_text(encoding='utf8').splitlines()]
+    assert any(row['decision']['action_level']=='A2' for row in rows)
+    assert {row['feedback']['outcome'] for row in rows if row['stage']=='outcome'}=={'helpful','unhelpful'}
+    assert any(row['event_id']==key and row['feedback']['timing']=='right' for row in rows)
+    assert c.session.task not in c.research.path.read_text(encoding='utf8')

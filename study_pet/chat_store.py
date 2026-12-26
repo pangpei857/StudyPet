@@ -1,5 +1,9 @@
 """Local conversations and editable learning plans; no API credentials."""
 from contextlib import closing
+from collections import OrderedDict
+
+# Share only live text across views in this process. Never bind it to SQL.
+_LIVE_TURNS = OrderedDict()
 import json
 import logging
 from pathlib import Path
@@ -44,16 +48,21 @@ class ChatStore:
     def new_conversation(self,title):
         identifier=uuid4().hex;now=stamp(utc_now())
         def apply(conn):
-            conn.execute('INSERT INTO conversations VALUES(?,?,?,?)',(identifier,' '.join(str(title).split())[:28] or '新的学习对话',now,now));return identifier
+            conn.execute('INSERT INTO conversations VALUES(?,?,?,?)',(identifier,'学习对话 '+now[:16],now,now));return identifier
         return self._run(apply)
 
     def conversations(self):
         return self._run(lambda c:[dict(row) for row in c.execute('SELECT * FROM conversations ORDER BY updated_at DESC LIMIT 100')],[])
 
+    def _live(self, row):
+        turn = dict(row)
+        turn.update(_LIVE_TURNS.get((self.path, turn['id']), {}))
+        return turn
+
     def turns(self,conversation_id,limit=300):
         def read(conn):
             rows=conn.execute('SELECT * FROM turns WHERE conversation_id=? ORDER BY created_at DESC,rowid DESC LIMIT ?',(conversation_id,limit)).fetchall()
-            return [dict(row) for row in reversed(rows)]
+            return [self._live(row) for row in reversed(rows)]
         return self._run(read,[])
 
     def start_turn(self,conversation_id,text,purpose,model,session_id=None,context_snapshot=None):
@@ -62,25 +71,33 @@ class ChatStore:
         context={k:context[k] for k in ('task','state','kind','planned_minutes','remaining_seconds') if k in context}
         def apply(conn):
             conn.execute('INSERT INTO turns(id,conversation_id,user_text,status,purpose,model,created_at,updated_at,session_id,context_snapshot) VALUES(?,?,?,?,?,?,?,?,?,?)',
-                (identifier,conversation_id,text,'pending',purpose,model,now,now,str(session_id) if session_id else None,json.dumps(context,ensure_ascii=False)))
+                (identifier,conversation_id,'','pending',purpose,model,now,now,str(session_id) if session_id else None,json.dumps(context,ensure_ascii=False)))
             conn.execute('UPDATE conversations SET updated_at=? WHERE id=?',(now,conversation_id));return identifier
-        return self._run(apply)
+        result = self._run(apply)
+        if result:
+            _LIVE_TURNS[self.path, identifier] = {'user_text': text}
+            while len(_LIVE_TURNS) > 300:
+                _LIVE_TURNS.popitem(last=False)
+        return result
 
     def related_turns(self,session_id=None,start=None,end=None):
         clauses=[];args=[]
         for expression,value in [('session_id=?',session_id),('created_at>=?',start),('created_at<?',end)]:
             if value is not None:clauses.append(expression);args.append(value)
         if not clauses:return []
-        return self._run(lambda c:[dict(r) for r in c.execute('SELECT * FROM turns WHERE '+
+        return self._run(lambda c:[self._live(r) for r in c.execute('SELECT * FROM turns WHERE '+
             ' AND '.join(clauses)+' ORDER BY created_at,id',args)],[])
 
     def update_turn(self,identifier,answer,status,error=''):
         now=stamp(utc_now())
         def apply(conn):
-            conn.execute('UPDATE turns SET answer=?,status=?,error=?,updated_at=? WHERE id=?',(answer,status,error[:500],now,identifier))
+            conn.execute('UPDATE turns SET answer=?,status=?,error=?,updated_at=? WHERE id=?',('',status,'生成中断' if error else '',now,identifier))
             conn.execute('UPDATE conversations SET updated_at=? WHERE id=(SELECT conversation_id FROM turns WHERE id=?)',(now,identifier))
             return True
-        return self._run(apply,False)
+        saved = self._run(apply,False)
+        if saved and (self.path, identifier) in _LIVE_TURNS:
+            _LIVE_TURNS[self.path, identifier].update(answer=answer, error=error)
+        return saved
 
     def save_plan(self,turn_id,plan):
         plan=parse_plan(json.dumps(plan,ensure_ascii=False))

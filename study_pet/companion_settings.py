@@ -5,14 +5,27 @@ from datetime import timezone, timedelta
 from PySide6.QtCore import Qt, Signal, QUrl
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QFormLayout, QFrame, QHBoxLayout,
-    QLabel, QLineEdit, QMessageBox, QPlainTextEdit, QPushButton, QScrollArea, QVBoxLayout, QWidget)
+    QLabel, QLineEdit, QMessageBox, QPlainTextEdit, QPushButton, QSpinBox, QScrollArea, QVBoxLayout, QWidget)
 
+from .persona_profile import ROLE_PRESETS
 from .care_strategy import MODE_LABELS
+from .support_policy import MOMENTS, STRATEGIES, TIMING_RATINGS
 from .history import KIND_LABELS, RESPONSE_LABELS
 
 
 class CompanionSettings(QDialog):
+    directory_requested = Signal()
+    directory_reset = Signal()
+    research_changed = Signal(bool)
+    export_requested = Signal()
+    clear_requested = Signal()
+    delivery_changed = Signal(str, str)
+    memory_stopped = Signal()
+    role_changed = Signal(str)
+    privacy_changed = Signal(str)
+    ollama_requested = Signal()
     mode_changed = Signal(str)
+    cue_changed = Signal(str, bool)
     audio_changed = Signal(bool)
     activity_changed = Signal(bool)
     activity_rules_changed = Signal(str, str)
@@ -67,20 +80,67 @@ class CompanionSettings(QDialog):
         form = QFormLayout()
         form.setContentsMargins(0, 2, 0, 0)
         form.setSpacing(8)
+        self.role = QComboBox()
+        for key, (label, *_) in ROLE_PRESETS.items():
+            self.role.addItem(label, key)
+        self.role.activated.connect(lambda _:self.role_changed.emit(self.role.currentData()))
+        form.addRow('一键角色', self.role)
         self.mode = QComboBox()
         for key, label in MODE_LABELS.items():
             self.mode.addItem(label, key)
         self.mode.setCurrentIndex(max(0, self.mode.findData(mode)))
         form.addRow('陪伴模式', self.mode)
         mode_box.addLayout(form)
-        guide = QLabel('安静陪伴关闭主动关怀；适时关心使用默认间隔；主动支持允许更早询问，但仍尊重勿扰和反馈。')
+        guide = QLabel('安静陪伴仅保留小动作。效率管家在打字时略过普通提醒，其他角色会等空隙。可在长期记忆中单独调整语气。')
         guide.setObjectName('muted')
         guide.setWordWrap(True)
         mode_box.addWidget(guide)
+        self.timing_note = QLabel()
+        self.timing_note.setObjectName('statusBox')
+        self.timing_note.setWordWrap(True)
+        mode_box.addWidget(self.timing_note)
+        self.timing_note.hide()
         self.reading = QCheckBox('朗读主动关怀')
         self.reading.setChecked(reading)
         mode_box.addWidget(self.reading)
+        water = QHBoxLayout()
+        self.hydrate = QCheckBox('温和喝水提醒')
+        self.hydrate_minutes = QSpinBox()
+        self.hydrate_minutes.setRange(5, 180)
+        self.hydrate_minutes.setValue(45)
+        self.hydrate_minutes.setSuffix(' 分钟')
+        water.addWidget(self.hydrate)
+        water.addWidget(self.hydrate_minutes)
+        mode_box.addLayout(water)
         layout.addWidget(mode_card)
+        privacy = QFrame()
+        privacy.setObjectName('card')
+        models = QVBoxLayout(privacy)
+        models.addWidget(QLabel('模型与隐私'))
+        self.privacy = QComboBox()
+        self.privacy.addItem('纯本地规则 · 不调用语言模型','rules')
+        self.privacy.addItem('本地 Ollama · 127.0.0.1:11434','ollama')
+        self.privacy.addItem('云端 DeepSeek · 需 API Key','deepseek')
+        self.privacy.activated.connect(lambda _:self.privacy_changed.emit(self.privacy.currentData()))
+        models.addWidget(self.privacy)
+        self.privacy_hint = QLabel()
+        self.privacy_hint.setWordWrap(True)
+        models.addWidget(self.privacy_hint)
+        self.ollama_test = QPushButton('切换到本地 Ollama 并测试连接')
+        self.ollama_test.clicked.connect(self.ollama_requested)
+        models.addWidget(self.ollama_test)
+        layout.addWidget(privacy)
+        layout.addWidget(QLabel('本地 Markdown 总结目录'))
+        self.summary_path = QLabel()
+        self.summary_path.setWordWrap(True)
+        self.summary_path.setTextFormat(Qt.TextFormat.PlainText)
+        layout.addWidget(self.summary_path)
+        paths = QHBoxLayout()
+        for text, signal in [('选择目录', self.directory_requested), ('使用默认目录', self.directory_reset)]:
+            button = QPushButton(text)
+            button.clicked.connect(signal)
+            paths.addWidget(button)
+        layout.addLayout(paths)
 
         # Card 2: Local Sigh Detection & Personal Samples
         audio_card = QFrame()
@@ -88,16 +148,25 @@ class CompanionSettings(QDialog):
         audio_box = QVBoxLayout(audio_card)
         audio_box.setContentsMargins(16, 14, 16, 14)
         audio_box.setSpacing(9)
-        audio_title = QLabel('本地叹气检测与个人样本')
+        audio_title = QLabel('本地声音线索与个人样本')
         audio_title.setObjectName('sectionTitle')
         audio_box.addWidget(audio_title)
-        self.audio = QCheckBox('开启本地麦克风叹气检测')
+        self.audio = QCheckBox('开启本地麦克风声音检测')
         self.audio.setChecked(audio)
         self.audio.setToolTip('本地分析；原始音频只在内存短暂保留，不保存、不上传。')
-        self.audio_focus_only = QCheckBox('仅在专注计时中检测叹气')
+        self.audio_focus_only = QCheckBox('仅在专注计时中检测声音')
         self.audio_focus_only.setChecked(audio_focus_only)
         audio_box.addWidget(self.audio)
         audio_box.addWidget(self.audio_focus_only)
+        self.audio_cues = {}
+        for key, title in [('audio_sigh_enabled', '叹气'), ('audio_sneeze_cough_enabled', '喷嚏与连续咳嗽'),
+                           ('audio_laughter_enabled', '笑声（仅作上下文，不主动提醒）')]:
+            check = QCheckBox(title)
+            check.setChecked(True)
+            check.toggled.connect(lambda value, k=key: self.cue_changed.emit(k, value))
+            self.audio_cues[key] = check
+            setattr(self, key, check)
+            audio_box.addWidget(check)
         self.sigh_sensitivity = QComboBox()
         for key, label in [('conservative', '保守'), ('balanced', '均衡'), ('sensitive', '灵敏')]:
             self.sigh_sensitivity.addItem(label, key)
@@ -187,7 +256,8 @@ class CompanionSettings(QDialog):
         mem_box.addWidget(mem_title)
         self.remember = QCheckBox('在本机记住我的陪伴反馈')
         mem_box.addWidget(self.remember)
-        note = QLabel('助手可根据不同学习轮次中的反馈减少同类打扰。关闭后暂停记录和使用；已有反馈可在此查看或清除。')
+        note = QLabel('轮末可选填最近一次提醒来得早还是晚，下次在相似情境调整等待。“有用”和“没帮上”会影响先给哪种提示。'
+                      '未回应只在一小时内减少打扰。关闭后暂停记录和使用，已有反馈可在此查看或清除。')
         note.setObjectName('muted')
         note.setWordWrap(True)
         mem_box.addWidget(note)
@@ -200,7 +270,27 @@ class CompanionSettings(QDialog):
         self.records.setMinimumHeight(96)
         self.records.setMaximumHeight(140)
         mem_box.addWidget(self.records)
+        self.delivery_kind = QComboBox()
+        for kind, label in KIND_LABELS.items():
+            self.delivery_kind.addItem(label, kind)
+        row = QHBoxLayout()
+        row.addWidget(self.delivery_kind)
+        for key, label in [('bubble', '恢复气泡'), ('ambient_only', '仅动作'), ('off', '关闭此类')]:
+            action = QPushButton(label)
+            action.clicked.connect(lambda _, tier=key: self.delivery_changed.emit(self.delivery_kind.currentData(), tier))
+            row.addWidget(action)
+        mem_box.addLayout(row)
+        mem_box.addWidget(QLabel('恢复气泡会重置当前学习方式下此类反馈偏好。'))
         layout.addWidget(mem_card)
+        self.research = QCheckBox('本地保存脱敏科研日志（默认关闭，不自动上传）')
+        self.research.toggled.connect(self.research_changed)
+        layout.addWidget(self.research)
+        actions_log = QHBoxLayout()
+        for label, signal in [('导出科研日志', self.export_requested), ('清空科研日志', self.clear_requested)]:
+            button = QPushButton(label)
+            button.clicked.connect(signal)
+            actions_log.addWidget(button)
+        layout.addLayout(actions_log)
         layout.addStretch()
 
         scroll.setWidget(body)
@@ -243,6 +333,8 @@ class CompanionSettings(QDialog):
 
     def set_memory_enabled(self, enabled):
         error = '' if self.memory.set_enabled(enabled) else self.memory.error
+        if not error and not enabled:
+            self.memory_stopped.emit()
         self.refresh_memory()
         if error:
             self.records.setPlainText(error)
@@ -253,18 +345,25 @@ class CompanionSettings(QDialog):
         self.remember.blockSignals(False)
         reduced = [KIND_LABELS[kind] for kind, preference in self.memory.preferences(self.learning_mode()).items()
                    if kind in KIND_LABELS and kind!='break_due' and preference.reduce_interruptions]
-        self.preferences.setText('当前学习方式已减少：'+'、'.join(reduced) if reduced else '')
+        self.preferences.setText('按反馈减少部分时机的打扰 · '+'、'.join(reduced) if reduced else '')
         self.preferences.setVisible(bool(reduced))
         zone = timezone(timedelta(hours=8))
-        rows = [f'{row.observed_at.astimezone(zone):%m-%d %H:%M}  '
-                f'{KIND_LABELS.get(row.kind, row.kind)} · {RESPONSE_LABELS.get(row.response, row.response)}'
-                for row in self.memory.recent(limit=30)]
+        rows = []
+        for row in self.memory.recent(limit=30):
+            parts = [KIND_LABELS.get(row.kind, row.kind), MOMENTS.get(row.moment),
+                     RESPONSE_LABELS.get(row.response, '' if row.response=='timing_only' else row.response),
+                     TIMING_RATINGS.get(row.timing)]
+            for method, rating in row.ratings.items():
+                parts.append(STRATEGIES[method] + ('有用' if rating=='helpful' else '没帮上'))
+            rows.append(f'{row.observed_at.astimezone(zone):%m-%d %H:%M}  ' + ' · '.join(filter(None, parts)))
         self.records.setPlainText(self.memory.error or '\n'.join(rows) or '还没有保存陪伴反馈。')
 
     def clear_memory(self):
         confirm = QMessageBox.question(self, '清除陪伴记忆', '清除用于调整关怀的反馈记忆？学习记录和对话仍会保留。')
         if confirm == QMessageBox.StandardButton.Yes:
             error = '' if self.memory.clear() else self.memory.error
+            if not error:
+                self.memory_stopped.emit()
             self.refresh_memory()
             if error:
                 self.records.setPlainText(error)

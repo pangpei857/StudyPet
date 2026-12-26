@@ -1,7 +1,7 @@
 import unittest
 from dataclasses import replace
 
-from study_pet.perception import Box, FaceFeatures, Observation, VisionSettings, ReminderPolicy, BrowCalibration, ReminderGate
+from study_pet.perception import Box, FaceFeatures, Observation, PhoneAttention, VisionSettings, BrowCalibration, ReminderGate
 from study_pet.vision_behavior import BehaviorTracker, BrowSignal, head_down
 
 
@@ -16,7 +16,8 @@ def observed(t,score=.1,yaw=43.,pitch=8.,quality=True,phone=False):
         yaw=yaw,pitch=pitch,quality_ok=quality,brow_geometry=.3)
     return Observation(t,phones=(PHONE,) if phone else (),hands=(HAND,) if phone else (),
         faces=(FACE,),brow_score=score,face_features=(feature,),primary_face=0,primary_id=1,
-        face_state='single',persons=(PERSON,),person_fresh=True)
+        face_state='single',persons=(PERSON,),person_fresh=True,
+        phone_attention=PhoneAttention(t,1,True,'looking',PHONE) if phone else None)
 
 
 class PersonalViewTests(unittest.TestCase):
@@ -184,16 +185,30 @@ class BehaviorIntervalTests(unittest.TestCase):
 
 
 class VisionUpgradeTests(unittest.TestCase):
-    def test_default_profile_and_legacy_mediapipe_migration(self):
-        self.assertEqual(VisionSettings().model_profile, 'yolo26_rtmpose')
-        migrated = VisionSettings.from_dict({'model_profile': 'yolo26_mediapipe',
-                                             'neutral_shoulder_y': 0.55,
-                                             'neutral_shoulder_width': 0.28,
-                                             'neutral_face_width': 0.14})
-        self.assertEqual(migrated.model_profile, 'yolo26_rtmpose')
-        self.assertAlmostEqual(migrated.neutral_shoulder_y, 0.55)
-        self.assertAlmostEqual(migrated.neutral_shoulder_width, 0.28)
-        self.assertAlmostEqual(migrated.neutral_face_width, 0.14)
+    def test_retired_model_choices_do_not_override_or_discard_current_controls(self):
+        active = VisionSettings(phone_seconds=19,learning_mode='paper',neutral_pitch=12.,
+                                neutral_shoulder_y=.55,neutral_shoulder_width=.28,
+                                neutral_face_width=.14,focus_only=False,record_behaviors=False)
+        for old in ('yolo26_mediapipe','yolo11_rtmpose','yolov8s','yolo26_rtmpose_semiuhpe',
+                    'yolo26_rtmpose',None,{},'unknown'):
+            with self.subTest(old=old):
+                settings = VisionSettings.from_dict(dict(active.as_dict(),model_profile=old,
+                                                          neutral_head_pitch=-80.))
+                self.assertEqual(settings,active)
+                self.assertNotIn('model_profile', settings.as_dict())
+                self.assertNotIn('neutral_head_pitch', settings.as_dict())
+                self.assertFalse(head_down(observed(0.,pitch=12.), settings))
+                self.assertTrue(head_down(observed(1.,pitch=34.), settings))
+
+    def test_face_pitch_requires_fresh_calibration_and_valid_primary_face(self):
+        settings = VisionSettings.from_dict({'neutral_head_pitch':10.})
+        view = replace(observed(1.,pitch=34.),asynchronous=True)
+        self.assertIsNone(head_down(view,settings))
+        settings.neutral_pitch=12.
+        self.assertTrue(head_down(view,settings))
+        self.assertIsNone(head_down(view.freshened(3.), settings))
+        self.assertIsNone(head_down(observed(1.,pitch=34.,yaw=85.),settings))
+        self.assertIsNone(head_down(observed(1.,pitch=34.,quality=False),settings))
 
     def test_phone_near_hand_accepts_wrist_skeleton_fallback_when_hands_occluded(self):
         phone = Box(.46, .58, .56, .74, .62)

@@ -1,4 +1,5 @@
 import unittest
+from dataclasses import replace
 import time
 import tempfile
 from pathlib import Path
@@ -6,10 +7,10 @@ from unittest.mock import patch
 
 from PySide6.QtCore import QObject,Signal,Qt,QEvent
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QLabel, QComboBox
 
 from study_pet.camera_ui import CameraPanel
-from study_pet.perception import Box,FaceFeatures,Observation,VisionSettings
+from study_pet.perception import Box,FaceFeatures,Observation,PhoneAttention,VisionSettings
 from study_pet.face_tracking import PrimaryFaceTracker
 from study_pet.ui import Companion,STYLE
 from study_pet.storage import Store
@@ -48,8 +49,10 @@ class CameraUiTests(unittest.TestCase):
     def frames(self,brow=0.,phone=True):
         for i in range(17):
             points=tuple((.48,.6) for _ in range(8))
-            o=Observation(i*.25,(Box(.4,.4,.6,.8,.9),) if phone else (),(points,),
-                (Box(.2,.1,.5,.3),),brow)
+            face,device=Box(.2,.1,.5,.3),Box(.4,.4,.6,.8,.9)
+            o=Observation(i*.25,(device,) if phone else (),(points,), (face,),brow,
+                face_features=(FaceFeatures(face),) if phone else (),
+                phone_attention=PhoneAttention(i*.25,None,True,'looking',device) if phone else None)
             self.controller.observation_ready.emit(o)
             self.controller.frame_ready.emit({'width':16,'height':12,'rgb':bytes(16*12*3)})
 
@@ -67,25 +70,74 @@ class CameraUiTests(unittest.TestCase):
         self.assertIsNotNone(self.panel.preview.image)
         self.assertIn('刚刚提醒',self.panel.notice.text())
 
-    def test_selected_model_persists_and_is_applied_on_next_start(self):
-        self.panel.on_devices([{'name':'测试摄像头','index':2,'backend':700}])
-        picker = self.panel.model_profile
-        self.assertEqual(picker.currentData(), 'yolo26_rtmpose')
-        picker.setCurrentIndex(picker.findData('yolo26_rtmpose_semiuhpe'))
-        loaded = VisionSettings.from_dict(self.saved[-1])
-        self.assertEqual(loaded.model_profile, 'yolo26_rtmpose_semiuhpe')
+    def test_already_delivered_episode_does_not_restart_shared_cooldown(self):
+        self.controller.start(0,700)
+        self.panel.settings.cooldown_seconds=30
+        self.calibrated_frames(0.,39.,phone=True)
+        self.assertEqual([e.kind for e in self.events],['phone'])
+        self.assertEqual(self.panel.policy.cooldown_remaining(39.),0.)
+        self.calibrated_frames(39.25,6.,score=.95,phone=True)
+        self.assertEqual([e.kind for e in self.events],['phone','care'])
+
+    def test_one_pipeline_is_shown_without_a_picker_and_keeps_camera_fallbacks(self):
+        names = [label.text() for label in self.panel.findChildren(QLabel)]
+        self.assertTrue(any('YOLO26s + RTMPose-s' in name for name in names))
+        self.assertFalse(any('YOLO' in box.itemText(i)
+                             for box in self.panel.findChildren(QComboBox) for i in range(box.count())))
+        self.panel.on_devices([{'name':'测试摄像头','index':2,'backend':700,
+                                'alternatives':[(5,1400)]}])
         self.assertEqual(self.controller.starts, [])
         self.panel.toggle_capture()
-        self.assertEqual(self.controller.start_options[-1], {'model_profile':'yolo26_rtmpose_semiuhpe'})
-        self.assertFalse(picker.isEnabled())
+        self.assertEqual(self.controller.start_options[-1], {'alternatives': [(5,1400)]})
         self.panel.toggle_capture()
-        self.assertTrue(picker.isEnabled())
+        with patch('study_pet.camera_ui.QFileDialog.getOpenFileName',return_value=('clip.avi','')):
+            self.panel.open_video()
+        self.assertEqual(self.controller.starts[-1], ('clip.avi',))
+        self.assertEqual(self.controller.start_options[-1], {})
 
     def test_video_test_and_hidden_pet_do_not_trigger(self):
         self.controller.start('video.avi');self.panel._video_mode=True;self.frames()
         self.assertEqual(self.events,[])
         self.panel._video_mode=False;self.visible=False;self.frames()
         self.assertEqual(self.events,[])
+
+    def test_video_never_publishes_presence_cues_or_history(self):
+        published=[]
+        for signal in (self.panel.presence_changed, self.panel.behavior_ready, self.panel.visual_cues_ready):
+            signal.connect(published.append)
+        self.panel._video_mode=True
+        self.controller.start('video.avi')
+        self.frames()
+        self.controller.stop()
+        self.assertEqual(published,[])
+        self.assertEqual(self.events,[])
+
+    def test_real_time_desk_status_relock_and_compact_layout(self):
+        self.controller.start(0,700)
+        self.panel.resize(860,620)
+        self.panel.settings.neutral_yaw=12.
+        self.panel.settings.neutral_pitch=None
+        self.panel.update_baseline_label()
+        face, phone = Box(.25,.1,.65,.4), Box(.46,.65,.58,.8)
+        o = Observation(1., phones=(phone,), faces=(face,), primary_id=5,
+                        face_features=(FaceFeatures(face, yaw=10., pitch=15.),),
+                        phone_attention=PhoneAttention(1., 5, True, 'looking', phone, (.51, .76)))
+        self.panel.on_observation(o)
+        self.panel.update_diagnostics(force=True)
+        self.assertIn('正在看手机', self.panel.phone_state.text())
+        self.panel.side_tabs.setCurrentIndex(1)
+        APP.processEvents()
+        self.assertTrue(self.panel.diagnostics.isVisible())
+        self.assertLess(self.panel.preview.geometry().bottom(), self.panel.status.geometry().top())
+        self.controller.relock=lambda:True
+        self.panel.relock_primary_user()
+        self.panel.on_observation(o)
+        self.assertIsNone(self.panel._observation)
+        self.assertEqual(self.panel.phone_state.styleSheet(),'')
+        self.panel.on_observation(replace(o, primary_id=6, phone_attention=PhoneAttention(1., 6, False, 'ear')))
+        self.panel.update_diagnostics(force=True)
+        self.assertIn('耳侧', self.panel.phone_state.text())
+        self.assertEqual(self.panel.policy.phone_duration,0.)
 
     def test_pause_settings_and_error_clear_pending_evidence(self):
         self.controller.start(0,700)
@@ -124,10 +176,10 @@ class CameraUiTests(unittest.TestCase):
         self.assertEqual(self.panel.settings.brow_threshold,.10)
         self.assertIn('实际生效阈值：0.10',self.panel.baseline_label.text())
 
-    def test_diagnostics_distinguish_detection_from_hand_relation(self):
+    def test_diagnostics_distinguish_detection_from_gaze(self):
         self.controller.start(0,700)
         self.controller.observation_ready.emit(Observation(0.,(Box(.4,.4,.6,.8,.9),),faces=(Box(.2,.1,.4,.3),)))
-        self.assertIn('已识别手机，未检测到手部',self.panel.diagnostics.text())
+        self.assertIn('已识别手机，等待视线判断',self.panel.diagnostics.text())
         self.assertIn('90%',self.panel.details.text())
         self.panel.focus_only.setChecked(True);self.focus=False;self.panel.update_diagnostics(force=True)
         self.assertIn('尚未开始专注计时',self.panel.diagnostics.text())
@@ -185,7 +237,8 @@ class CameraUiTests(unittest.TestCase):
                 yaw=43.,pitch=pitch,brow_geometry=.3)
             o=Observation(start+index*.25,phones=(Box(.4,.4,.6,.8,.9),) if phone else (),
                 hands=(tuple((.48,.6) for _ in range(8)),) if phone else (),faces=(face,),
-                brow_score=score,face_features=(feature,),primary_face=0,primary_id=1,face_state='single')
+                brow_score=score,face_features=(feature,),primary_face=0,primary_id=1,face_state='single',
+                phone_attention=PhoneAttention(start+index*.25,1,True,'looking',Box(.4,.4,.6,.8,.9)) if phone else None)
             self.controller.observation_ready.emit(o)
 
     def test_two_step_side_view_calibration_applies_personal_action_threshold(self):
@@ -234,8 +287,10 @@ class CompanionVisionTests(unittest.TestCase):
             panel.phone_duration.setValue(3);controller.set_state('running','测试观察')
             def feed(start):
                 for i in range(17):
-                    o=Observation(start+i*.25,(Box(.4,.4,.6,.8,.9),),
-                        (tuple((.48,.6) for _ in range(8)),),(Box(.2,.1,.5,.3),))
+                    face,phone=Box(.2,.1,.5,.3),Box(.4,.4,.6,.8,.9)
+                    o=Observation(start+i*.25,(phone,),
+                        (tuple((.48,.6) for _ in range(8)),),(face,),face_features=(FaceFeatures(face),),
+                        phone_attention=PhoneAttention(start+i*.25,None,True,'looking',phone))
                     panel.on_observation(o)
                     panel.on_frame({'width':16,'height':12,'rgb':bytes(16*12*3)})
             feed(0.)

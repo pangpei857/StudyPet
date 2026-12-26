@@ -1,9 +1,12 @@
 # -*- mode: python ; coding: utf-8 -*-
 from pathlib import Path
+from importlib.util import find_spec
 from sysconfig import get_path
 
 from PyInstaller.utils.hooks import collect_all, collect_dynamic_libs, copy_metadata
 
+if find_spec('sherpa_onnx') is None:
+    raise RuntimeError('Missing sherpa-onnx. Install requirements-dev.txt before packaging.')
 site = Path(get_path('platlib'))
 mp_data, mp_bins, mp_hidden = collect_all('mediapipe', include_py_files=False,
                                           filter_submodules=lambda n: 'test' not in n.split('.'))
@@ -23,10 +26,14 @@ audio_dir = Path('_sounddevice_data/portaudio-binaries')
 binaries = (mp_bins + cam_bins + sherpa_bins + winrt_bins + collect_dynamic_libs('onnxruntime')
             + [(str(site / audio_dir / 'libportaudio64bit.dll'), str(audio_dir))])
 
-model_files = ['face_landmarker.task', 'hand_landmarker.task', 'phone_yolov8s.onnx',
-               'manifest.json', 'NOTICE.md', 'ULTRALYTICS-LICENSE.txt', 'phone_yolo26s.onnx',
-               'rtmpose_s_body7.onnx', 'MMPOSE-LICENSE.txt', 'semiuhpe_resnet50.onnx',
-               'SEMIUHPE-LICENSE.txt', 'surround-sigh.onnx', 'SURROUND-SOUND-NOTICE.md']
+model_files = ['face_landmarker.task', 'hand_landmarker.task',
+               'phone_yolo26s.onnx', 'rtmpose_s_body7.onnx', 'gazelle_pico_inout.onnx',
+               'puc_l_48x48.onnx', 'phone_fusion.onnx', 'GAZELLE-LICENSE.txt', 'PUC-LICENSE.txt',
+               'manifest.json', 'NOTICE.md', 'ULTRALYTICS-LICENSE.txt', 'MMPOSE-LICENSE.txt',
+               'surround-sigh.onnx', 'SURROUND-SOUND-NOTICE.md',
+               'yamnet.tflite', 'YAMNET-LICENSE.txt', 'YAMNET-NOTICE.md']
+if Path('assets/models/nvv-multiclass.onnx').is_file():
+    model_files.append('nvv-multiclass.onnx')
 datas = [('assets/cat-animations', 'assets/cat-animations'), ('assets/cat.ico', 'assets')]
 datas += [(str(Path('assets/models') / name), 'assets/models') for name in model_files]
 datas += mp_data + cam_data + winrt_data + copy_metadata('onnxruntime')

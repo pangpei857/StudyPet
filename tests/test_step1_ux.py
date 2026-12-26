@@ -1,5 +1,5 @@
 """Step 1 UX simplification and bug-fix regression tests."""
-from datetime import datetime, timedelta
+from datetime import datetime
 from pathlib import Path
 import tempfile
 import unittest

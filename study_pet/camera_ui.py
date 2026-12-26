@@ -5,12 +5,12 @@ from dataclasses import replace
 from PySide6.QtCore import QPointF, QRectF, Qt, Signal, QTimer
 from PySide6.QtGui import QColor, QImage, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import (QAbstractSpinBox,QCheckBox,QComboBox,QDoubleSpinBox,QFileDialog,QFormLayout,
-    QHBoxLayout,QLabel,QLayout,QPushButton,QScrollArea,QSizePolicy,QSpinBox,QVBoxLayout,QWidget,QGroupBox)
+    QHBoxLayout,QLabel,QLayout,QPushButton,QScrollArea,QSizePolicy,QSpinBox,QTabWidget,QVBoxLayout,QWidget,QGroupBox)
 
 from .perception import BrowCalibration, ReminderPolicy, VisionSettings, ReminderGate, FeedbackEvent
 from .vision_behavior import BrowSignal, BehaviorTracker, VisualCueTracker, head_down
 from .face_tracking import FaceDiagnostics
-from .vision_profiles import BODY_LINKS, BODY_POINT_MIN_SCORE, DEFAULT_VISION_PROFILE, VISION_PROFILES
+from .vision_config import BODY_LINKS, BODY_POINT_MIN_SCORE, VISION_LABEL
 
 FACE_REASONS={
     'acquiring_primary':'正在确认主用户','primary_missing':'等待重新看清主用户',
@@ -19,6 +19,16 @@ FACE_REASONS={
     'single_recovery':'正在确认恢复单人','confirmed_multiple':'已确认多人',
     'stale_face':'面部结果过期','invalid_timestamp':'时间戳异常',
     'stable_primary':'主用户稳定','phone_attached_filtered':'已排除疑似手机假脸',
+}
+PHONE_REASONS = {
+    'held': '正在看手中的手机', 'looking': '正在看手机', 'confirming': '正在确认视线',
+    'ear': '手机在耳侧，已排除', 'outside': '视线可能在画面外', 'away': '视线未指向手机',
+    'weak': '手机或视线不清晰', 'ambiguous': '注视目标不确定', 'face': '等待清晰的面部',
+    'owner': '等待确认主用户', 'stale': '结果过期', 'model': '模型不可用，判断已暂停',
+    'no_phone': '未检出手机', 'pending': '正在判断视线', 'occluded': '手机暂被遮挡',
+    'side': '侧转过大，暂停判断',
+    'unassigned': '手机归属不明，暂停判断',
+    'conflict': '眼神与目标不符，暂停判断',
 }
 
 
@@ -70,7 +80,7 @@ class PreviewCanvas(QWidget):
     def __init__(self,parent=None):
         super().__init__(parent)
         self.setMinimumSize(420,180)
-        self.image=None;self.observation=None;self.mirrored=True
+        self.image=None;self.observation=None;self.mirrored=True;self.show_hand_roi=True
         self.message='开启摄像头后，画面会显示在这里。'
         self.setAccessibleName('本地视觉预览')
 
@@ -127,11 +137,39 @@ class PreviewCanvas(QWidget):
         for hand in o.hands if o.face_fresh else ():
             p.setPen(Qt.PenStyle.NoPen);p.setBrush(QColor('#7DD7CE'))
             for x,y in hand:p.drawEllipse(point(x,y),2,2)
+        if self.show_hand_roi and o.phone_fresh and o.primary_body and o.hand_roi is not None:
+            rect=box_rect(o.hand_roi)
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.setPen(QPen(QColor('#47DCE4'),2,Qt.PenStyle.DashLine))
+            p.drawRoundedRect(rect,6,6)
+            label=QRectF(rect.left(),rect.bottom()-20,86,20)
+            if rect.width() >= 86 and not any(label.intersects(box_rect(b)) for b in o.phones):
+                p.fillRect(label,QColor('#47DCE4'))
+                p.setPen(QColor('#123E46'))
+                p.drawText(label,Qt.AlignmentFlag.AlignCenter,'手部交互区')
+        attention = o.phone_attention
+        if o.phone_fresh and o.has_primary:
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.setPen(QPen(QColor('#B9C3C1'), 1, Qt.PenStyle.DashLine))
+            for phone in o.projected_phones:
+                p.drawRect(box_rect(phone))
         for phone in o.phones if o.phone_fresh else ():
-            rect=box_rect(phone);p.setBrush(Qt.BrushStyle.NoBrush);p.setPen(QPen(QColor('#FFD36A'),2.5));p.drawRect(rect)
-            label=QRectF(rect.left(),max(target.top(),rect.top()-24),100,23)
-            p.fillRect(label,QColor('#FFD36A'));p.setPen(QColor('#3B3016'))
-            p.drawText(label,Qt.AlignmentFlag.AlignCenter,f'手机 {phone.score:.0%}')
+            rect=box_rect(phone);p.setBrush(Qt.BrushStyle.NoBrush)
+            colour=QColor('#FFD36A')
+            if o.phone_in_use and attention and phone.same_device(attention.target):
+                colour=QColor('#78E8B3')
+            p.setPen(QPen(colour,2.5));p.drawRect(rect)
+            left = min(rect.left(), target.right()-94)
+            label=QRectF(left,max(target.top(),rect.top()-24),94,23)
+            if any(label.intersects(box_rect(b)) for b in o.faces):
+                label.moveTop(min(rect.bottom()+1, target.bottom()-23))
+            p.fillRect(label,colour);p.setPen(QColor('#3B3016'))
+            p.drawText(label,Qt.AlignmentFlag.AlignCenter,f'手机框 {phone.score:.0%}')
+        if (o.has_primary and o.phone_fresh and attention and attention.gaze_point
+                and (attention.in_frame or 0) >= .5):
+            p.setPen(QPen(QColor('#1A3840'), 1.5))
+            p.setBrush(QColor('#7FDBFF'))
+            p.drawEllipse(point(*attention.gaze_point), 5, 5)
         for i, person in enumerate(o.persons):
             primary = o.primary_body is not None and i == o.primary_person
             if not o.person_fresh and not primary:
@@ -166,6 +204,7 @@ class CameraPanel(QWidget):
         self.face_diagnostics=FaceDiagnostics()
         self.gate=gate or ReminderGate()
         self._last_notice_at=0.;self._video_mode=False
+        self._relocking_from = None
         self._observation=None;self._last_preview_at=None;self._preview_fps=0.;self._preview_delay=0.
         self._last_diagnostics_at=0.
         self.setWindowTitle('猫咪 · 视觉陪伴')
@@ -182,38 +221,43 @@ class CameraPanel(QWidget):
         self.start.setEnabled(False)
         self.relock_btn=QPushButton('重新锁定');self.relock_btn.setToolTip('清除当前主用户锁定，重新锁定镜头正前方的主用户。')
         self.relock_btn.clicked.connect(self.relock_primary_user);self.relock_btn.setEnabled(False)
-        self.video=QPushButton('视频测试');self.video.setToolTip('使用本地视频验证识别；测试视频不会自动触发桌宠提醒。')
+        self.video=QPushButton('视频测试');self.video.setToolTip('用本地视频查看判断结果。测试时不提醒，也不写入学习记录。')
         self.video.clicked.connect(self.open_video)
         devices.addWidget(self.devices,1);devices.addWidget(self.refresh);devices.addWidget(self.start);devices.addWidget(self.relock_btn);devices.addWidget(self.video)
         outer.addLayout(devices)
-        models = QHBoxLayout()
-        models.addWidget(QLabel('识别方案'))
-        self.model_profile = QComboBox()
-        self.model_profile.setAccessibleName('识别方案')
-        for key, profile in VISION_PROFILES.items():
-            self.model_profile.addItem(profile.label, key)
-        self.model_profile.setCurrentIndex(max(0, self.model_profile.findData(self.settings.model_profile)))
-        self.settings.model_profile = self.model_profile.currentData()
-        self.model_profile.setToolTip('YOLO 检测人体和手机。MediaPipe Pose 或 RTMPose 绘制身体关键点。切换前请关闭当前采集。')
-        models.addWidget(self.model_profile,1)
-        outer.addLayout(models)
+        status_row = QHBoxLayout()
+        pipeline = QLabel(f'本机识别 · {VISION_LABEL}')
+        pipeline.setObjectName('muted')
+        pipeline.setToolTip('Gaze-LLE 估计注视目标，PUC 辅助判断持机，LightGBM 综合判断后由短时窗口确认。')
+        status_row.addWidget(pipeline, 1)
+        self.phone_state = QLabel('手机 · 等待画面')
+        self.phone_state.setToolTip('蓝点表示估计注视位置。黄色框表示手机，绿色框表示持续注视，虚线框不计时。')
+        status_row.addWidget(self.phone_state)
+        outer.addLayout(status_row)
         columns=QHBoxLayout();columns.setSpacing(18)
         preview_col=QVBoxLayout();preview_col.setSpacing(6)
         self.preview=PreviewCanvas();preview_col.addWidget(self.preview,1)
         self.status=QLabel('摄像头已关闭');self.status.setWordWrap(True);preview_col.addWidget(self.status)
         self.details=QLabel('手机：—    手部：—    面部：—');self.details.setWordWrap(True);self.details.setObjectName('muted')
-        preview_col.addWidget(self.details)
         self.performance=QLabel('预览帧率：— · 面部延迟：—');self.performance.setWordWrap(True)
-        self.performance.setObjectName('muted');preview_col.addWidget(self.performance)
+        self.performance.setObjectName('muted')
+        legend=QLabel('蓝点为估计注视位置，黄框标出手机，绿框表示持续注视。')
+        legend.setObjectName('muted');legend.setWordWrap(True);preview_col.addWidget(legend)
         self.mirror=QCheckBox('镜像预览');self.mirror.setChecked(True)
-        self.mirror.toggled.connect(self.set_mirror);preview_col.addWidget(self.mirror)
+        self.mirror.toggled.connect(self.set_mirror)
+        options=QHBoxLayout()
+        options.addWidget(self.mirror)
+        self.show_roi=QCheckBox('显示手部交互区')
+        self.show_roi.setChecked(True)
+        self.show_roi.toggled.connect(self.set_roi_visible)
+        options.addWidget(self.show_roi)
+        preview_col.addLayout(options)
         columns.addLayout(preview_col,1)
         settings_body=QWidget()
         side=QVBoxLayout(settings_body);side.setContentsMargins(0,0,0,0);side.setSpacing(12)
         side.setSizeConstraint(QLayout.SizeConstraint.SetMinimumSize)
         self.settings_scroll=QScrollArea();self.settings_scroll.setWidgetResizable(True)
         self.settings_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self.settings_scroll.setMinimumWidth(280);self.settings_scroll.setMaximumWidth(320)
         self.settings_scroll.setStyleSheet('QScrollArea{border:0;background:transparent;} QScrollArea>QWidget>QWidget{background:transparent;}')
         self.settings_scroll.setWidget(settings_body)
         group=QGroupBox('提醒设置');form=QFormLayout(group);form.setSpacing(10)
@@ -265,20 +309,38 @@ class CameraPanel(QWidget):
         self.diagnostics=QLabel('等待识别结果。');self.diagnostics.setWordWrap(True)
         self.diagnostics.setTextFormat(Qt.TextFormat.PlainText)
         self.diagnostics.setObjectName('statusBox')
-        preview_col.insertWidget(3,self.diagnostics)
         self.snooze=QPushButton('暂停提醒 10 分钟');self.snooze.clicked.connect(self.toggle_snooze);side.addWidget(self.snooze)
         self.pause_status=QLabel('');self.pause_status.setWordWrap(True);self.pause_status.setObjectName('muted');side.addWidget(self.pause_status)
         self._control_timer=QTimer(self);self._control_timer.timeout.connect(self.update_reminder_controls)
         self._control_timer.setInterval(1000)
-        hint=QLabel('侧置摄像头：按平常学习姿势做①，再做②；移动镜头后请重新校准。接近完全侧脸或眉眼被挡时显示无法判断。\n\n低头不等于分心。纸质 / 混合模式延后姿势关怀；手机关联也不能判断用途。\n\n暂停提醒仍可记录行为摘要；取消记录可停止保存。主用户被遮挡时，会等待重新确认。')
+        hint=QLabel('侧置摄像头按平常学习姿势做①，再做②。移动镜头后请重新校准。\n\n蓝点是估计注视位置。看桌上的手机也可计时，只拿着或贴耳通话不计时。画面不能说明使用目的。\n\n纸质和混合模式会延后低头关怀。暂停提醒仍可记录摘要，取消记录可停止保存。')
         hint.setWordWrap(True);hint.setObjectName('muted');side.addWidget(hint);side.addStretch()
-        columns.addWidget(self.settings_scroll);outer.addLayout(columns,1)
+        self.side_tabs = QTabWidget()
+        self.side_tabs.setFixedWidth(320)
+        self.side_tabs.addTab(self.settings_scroll, '陪伴设置')
+        info = QWidget()
+        info_layout = QVBoxLayout(info)
+        info_layout.setSpacing(12)
+        info_layout.setSizeConstraint(QLayout.SizeConstraint.SetMinimumSize)
+        for heading, label in (('当前判断', self.diagnostics), ('画面线索', self.details), ('运行性能', self.performance)):
+            info_layout.addWidget(QLabel(heading))
+            info_layout.addWidget(label)
+        hint = QLabel('手机框旁的百分比表示物体检测置信度。灰色虚线手机框来自上一帧，不参与计时。')
+        hint.setWordWrap(True);hint.setObjectName('muted')
+        info_layout.addWidget(hint)
+        info_layout.addStretch()
+        info_scroll = QScrollArea()
+        info_scroll.setWidgetResizable(True)
+        info_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        info_scroll.setStyleSheet(self.settings_scroll.styleSheet())
+        info_scroll.setWidget(info)
+        self.side_tabs.addTab(info_scroll, '识别详情')
+        columns.addWidget(self.side_tabs);outer.addLayout(columns,1)
         self.notice=QLabel('等待开启。你可以随时关闭摄像头或暂停提醒。');self.notice.setWordWrap(True)
         self.notice.setObjectName('warmPill')
         outer.addWidget(self.notice)
         for control in (self.phone,self.care,self.head,self.confused,self.distracted,self.focus_only,self.record):control.toggled.connect(self.save_settings)
         self.learning_mode.currentIndexChanged.connect(self.save_settings)
-        self.model_profile.currentIndexChanged.connect(self.save_settings)
         for control in (self.phone_duration,self.care_duration,self.cooldown,self.brow):control.valueChanged.connect(self.save_settings)
         controller.state_changed.connect(self.on_state)
         controller.devices_changed.connect(self.on_devices)
@@ -307,26 +369,28 @@ class CameraPanel(QWidget):
         device=self.devices.currentData()
         if device:
             self._video_mode=False;self.policy.reset_evidence()
-            options = self.model_options()
-            alternatives=device.get('alternatives',())
-            if alternatives:options['alternatives']=alternatives
-            self.controller.start(device['index'],device['backend'],**options)
-
-    def model_options(self):
-        return {'model_profile': self.settings.model_profile}
+            self.controller.start(device['index'], device['backend'],
+                                  alternatives=device.get('alternatives', ()))
 
     def relock_primary_user(self):
         if self.controller.state!='running':return
-        if hasattr(self.controller,'relock'):
-            self.controller.relock()
-        self.policy.reset_evidence();self.brow_signal.reset();self.calibration=None
+        if hasattr(self.controller,'relock') and self.controller.relock() and self._observation is not None:
+            self._relocking_from = self._observation.primary_id
+        self.flush_behaviors();self.reset_behaviors();self.calibration=None
+        self._observation = self.preview.observation = None
+        self._last_diagnostics_at = 0.
+        self.phone_state.setText('手机 · 等待重新锁定')
+        self.phone_state.setStyleSheet('')
+        self.details.setText('等待重新锁定主用户。')
+        self.diagnostics.setText('等待新的识别结果。')
+        self.preview.update()
         self.notice.setText('正在重新锁定正前方的主用户…')
 
     def open_video(self):
         if self.controller.active:return
         path,_=QFileDialog.getOpenFileName(self,'选择本地视频进行识别测试','','视频文件 (*.mp4 *.avi *.mov *.mkv *.webm)')
         if path:
-            self._video_mode=True;self.policy.reset_evidence();self.controller.start(path,**self.model_options())
+            self._video_mode=True;self.policy.reset_evidence();self.controller.start(path)
 
     def on_state(self,state,text):
         active=self.controller.active or state in {'starting','previewing','running','stopping'}
@@ -334,15 +398,18 @@ class CameraPanel(QWidget):
         self.start.setText('关闭视频' if self._video_mode and active else '关闭摄像头' if active else '开启摄像头')
         self.start.setEnabled(state!='stopping' and (active or self.devices.currentData() is not None))
         self.video.setEnabled(not active);self.refresh.setEnabled(not active);self.devices.setEnabled(not active)
-        self.model_profile.setEnabled(not active)
         self.calibrate.setEnabled(state=='running' and not self._video_mode)
         self.calibrate_frown.setEnabled(state=='running' and not self._video_mode and self.settings.baseline is not None)
         self.relock_btn.setEnabled(state=='running')
         if state not in {'previewing','running'}:
             self.flush_behaviors();self.reset_behaviors()
-            self.presence_changed.emit({'state':'unknown','timestamp':time.monotonic(),
-                'reason':'摄像头未运行','text':'未观测 · '+text})
+            self._relocking_from = None
+            if not self._video_mode:
+                self.presence_changed.emit({'state':'unknown','timestamp':time.monotonic(),
+                    'reason':'摄像头未运行','text':'未观测 · '+text})
             self.preview.clear(text);self.details.setText('手机：—    手部：—    面部：—')
+            self.phone_state.setText('手机 · 等待画面')
+            self.phone_state.setStyleSheet('')
             self.performance.setText('预览帧率：— · 面部延迟：—');self.diagnostics.setText('等待识别结果。')
             self._observation=None;self._last_preview_at=None;self._preview_fps=0.
             self._last_diagnostics_at=0.
@@ -356,13 +423,16 @@ class CameraPanel(QWidget):
         s.phone_enabled=self.phone.isChecked();s.care_enabled=self.care.isChecked();s.focus_only=self.focus_only.isChecked()
         s.head_enabled=self.head.isChecked();s.learning_mode=self.learning_mode.currentData()
         s.confused_enabled=self.confused.isChecked();s.distracted_enabled=self.distracted.isChecked()
-        s.model_profile=self.model_profile.currentData()
         if s.record_behaviors!=self.record.isChecked():self.flush_behaviors();self.reset_behaviors()
         s.record_behaviors=self.record.isChecked()
         s.phone_seconds=self.phone_duration.value();s.care_seconds=self.care_duration.value()
         s.cooldown_seconds=self.cooldown.value();s.brow_threshold=self.brow.value()
         self.policy.reset_evidence();self.brow_signal.reset();self.visual_cues.reset();self.settings_changed.emit(s.as_dict())
         self.update_baseline_label();self.update_diagnostics(force=True)
+
+    def set_roi_visible(self,enabled):
+        self.preview.show_hand_roi=enabled
+        self.preview.update()
 
     def set_mirror(self,checked):self.preview.mirrored=checked;self.preview.update()
 
@@ -372,7 +442,7 @@ class CameraPanel(QWidget):
         text='尚未校准。' if value is None else f'自然基线 {value:.2f} · 推荐阈值 {recommendation:.2f}。'
         frown=self.settings.frown_baseline
         if frown is not None:text+=f'\n皱眉样本 {frown:.2f}。'
-        if self.settings.neutral_yaw is not None:
+        if self.settings.neutral_yaw is not None and self.settings.neutral_pitch is not None:
             text+=f'\n学习视角：左右 {self.settings.neutral_yaw:.0f}° / 俯仰 {self.settings.neutral_pitch:.0f}°。'
         self.baseline_label.setText(text+f'\n实际生效阈值：{self.settings.brow_threshold:.2f}，以输入框为准。')
         self.apply_recommended.setEnabled(recommendation is not None)
@@ -395,7 +465,7 @@ class CameraPanel(QWidget):
 
     def flush_behaviors(self):
         for event in self.behaviors.flush():
-            if self.settings.record_behaviors:self.behavior_ready.emit(event)
+            if self.settings.record_behaviors and not self._video_mode:self.behavior_ready.emit(event)
 
     def reset_behaviors(self):
         self.behaviors.reset();self.brow_signal.reset();self.visual_cues.reset();self._announced.clear();self._presence_key=None
@@ -404,9 +474,8 @@ class CameraPanel(QWidget):
     def reminder_result(self,event,delivered):
         """The central coach acknowledges a candidate synchronously.
 
-        Rejected candidates are reconsidered only from a fresh observation;
-        they are neither queued nor marked as already shown for this episode.
-        A small retry delay avoids hammering the UI while global snooze runs.
+        An accepted candidate may already be queued for a better moment.
+        Only retry a rejected candidate after a fresh observation.
         """
         if delivered:return
         identifier=event.behavior_id or self.behaviors.event_id(event.kind)
@@ -417,10 +486,13 @@ class CameraPanel(QWidget):
         segment=self.behaviors.segments.get(event.kind)
         evidence={'phone':self.policy._phone,'care':self.policy._care}.get(event.kind)
         if segment is not None and evidence is not None:
-            evidence.duration=segment['duration'];evidence.active=segment['active'];evidence.last_seen=now
+            evidence.duration=segment['duration'];evidence.active=segment['active'];evidence.last_seen=segment['last_positive']
 
     def _emit_behavior_updates(self,o,focus_active):
-        for event in self.behaviors.update(o,active=focus_active and not self._video_mode):
+        events = self.behaviors.update(o,active=focus_active and not self._video_mode)
+        if self._video_mode:
+            return
+        for event in events:
             if self.settings.record_behaviors:self.behavior_ready.emit(event)
         key=(self.behaviors.state,self.behaviors.reason)
         if key!=self._presence_key:
@@ -460,6 +532,12 @@ class CameraPanel(QWidget):
 
     def on_observation(self,o):
         if self.controller.state!='running':return
+        if self._relocking_from is not None:
+            # The worker may still have the previous owner's output in flight.
+            if o.primary_id == self._relocking_from:
+                return
+            if o.primary_id is not None:
+                self._relocking_from = None
         self.face_diagnostics.record(o)
         self._observation=o;self.preview.observation=o;self.preview.update()
         if self.calibration is not None:
@@ -469,9 +547,6 @@ class CameraPanel(QWidget):
                 calibration=self.calibration;self.calibration=None;s=self.settings
                 if not calibration.stable:
                     self.notice.setText('校准期间姿态或表情波动较大，未应用。请保持同一学习姿态后重试。')
-                    self.update_diagnostics();return
-                if self._calibration_mode!='frown' and o.head_model_enabled and calibration.median_head_pitch() is None:
-                    self.notice.setText('头部姿态样本不足，未应用校准。请保持头部完整入镜后重试。')
                     self.update_diagnostics();return
                 if self._calibration_mode=='frown':
                     if value-s.baseline<max(.08,calibration.noise*3,s.baseline_noise*3):
@@ -487,7 +562,6 @@ class CameraPanel(QWidget):
                 else:
                     s.baseline=value;s.baseline_noise=calibration.noise
                     s.neutral_yaw=calibration.median_feature('yaw');s.neutral_pitch=calibration.median_feature('pitch')
-                    s.neutral_head_pitch=calibration.median_head_pitch() if o.head_model_enabled else None
                     s.neutral_roll=calibration.median_feature('roll')
                     s.neutral_geometry=calibration.median_feature('brow_geometry')
                     s.neutral_shoulder_y=calibration.median_shoulder_y()
@@ -510,13 +584,17 @@ class CameraPanel(QWidget):
         paused=self.gate.snoozed
         focus_active,visible=self.context()
         self._emit_behavior_updates(o,focus_active)
+        # A repeated candidate for the same episode must not consume the
+        # global cooldown or suppress a different reminder that could be sent.
+        phone_delivered = self.behaviors.event_id('phone') in self._announced
+        care_delivered = self.behaviors.event_id('care') in self._announced
         event=self.policy.update(o,focus_active=focus_active,pet_visible=visible,snoozed=paused or self._video_mode,
-            phone_paused=self.gate.phone_paused,care_paused=self.gate.care_paused)
+            phone_paused=self.gate.phone_paused or phone_delivered,
+            care_paused=self.gate.care_paused or care_delivered)
         identifier=None
         if event:
             identifier=self.behaviors.event_id(event.kind)
-            if identifier and identifier in self._announced:event=None
-            elif identifier:event=replace(event,behavior_id=identifier if self.settings.record_behaviors else None)
+            if identifier:event=replace(event,behavior_id=identifier if self.settings.record_behaviors else None)
         head_segment=self.behaviors.segments.get('head_down')
         head_wait=self.settings.head_seconds*({'computer':1,'mixed':2,'paper':3}[self.settings.learning_mode])
         if (event is None and self.settings.head_enabled and focus_active and visible and not paused
@@ -530,7 +608,9 @@ class CameraPanel(QWidget):
         if event:
             if identifier:self._announced.add(identifier)
             self._last_notice_at=o.timestamp
-            self.notice.setText('刚刚提醒：'+event.text.replace('\n',' '));self.feedback_requested.emit(event)
+            # A connected coach replaces this fallback with the real decision
+            # (including deferral and withdrawal) in the same Qt signal call.
+            self.notice.setText('刚刚提醒条件已满足，正在确认时机。');self.feedback_requested.emit(event)
         elif o.timestamp-self._last_notice_at>8:
             if self._video_mode:message='视频测试中：仅显示识别结果，不自动提醒。'
             elif paused:message='提醒已暂停，预览继续。'
@@ -542,7 +622,7 @@ class CameraPanel(QWidget):
             elif not o.face_fresh:message='面部结果已过期，等待新的识别结果。'
             elif not o.has_primary:message='人脸暂不确定，暂停累计：'+FACE_REASONS.get(o.face_reason,'等待稳定主用户')
             elif self.gate.phone_paused:message='手机提醒暂时暂停，眉部关怀仍按设置工作。'
-            elif self.policy.phone_duration>0:message=f'手机靠近手部：{self.policy.phone_duration:.0f} / {self.settings.phone_seconds} 秒'
+            elif o.phone_in_use and self.policy.phone_duration>0:message=f'持续看手机 {self.policy.phone_duration:.0f} / {self.settings.phone_seconds} 秒'
             elif self.policy.care_duration>0:message=f'眉部变化：{self.policy.care_duration:.0f} / {self.settings.care_seconds} 秒'
             else:message='正在安静陪伴，提醒之间会保留冷却时间。'
             self.notice.setText(message)
@@ -556,40 +636,40 @@ class CameraPanel(QWidget):
             self.performance.setText(f'预览 {self._preview_fps:.0f} 帧/秒 · 等待识别结果')
             return
         self._last_diagnostics_at=now;o=o.freshened(now)
+        attention = o.phone_attention
+        status = PHONE_REASONS.get(attention.reason, '暂时无法判断') if attention else '等待判断'
+        self.phone_state.setText('手机 · ' + status)
+        style = 'color:#16604C;font-weight:600' if o.phone_in_use else ''
+        if self.phone_state.styleSheet()!=style:
+            self.phone_state.setStyleSheet(style)
         phone_text=('等待更新' if not o.phone_fresh else
+            '未能关联主用户' if o.unassigned_phone else
             f'已识别 {max(p.score for p in o.phones):.0%}' if o.phones else '未识别')
         brow_text=f'{o.brow_score:.2f}' if o.brow_reliable else '等待确认'
         face_text=FACE_REASONS.get(o.face_reason,'单人' if o.has_primary else '等待确认') if o.face_fresh else '已过期'
-        self.details.setText(f'手机：{phone_text} · 手部 {len(o.hands) if o.face_fresh else 0} · 人脸候选 {len(o.faces)}（{face_text}）\n'
-            f'手部关联：{"满足" if o.phone_near_hand else "不满足"} · 眉部分值 {brow_text} / 阈值 {self.settings.brow_threshold:.2f}')
+        hand_text = '手部靠近' if o.phone_near_hand else '无手部关联'
+        if attention and attention.holding is not None and attention.holding >= .65:
+            hand_text = '疑似持机'
+        self.details.setText(f'手机：{phone_text} · {hand_text} · 人脸候选 {len(o.faces)}（{face_text}）\n'
+            f'手部 {len(o.hands) if o.face_fresh else 0} · 眉部分值 {brow_text} / 阈值 {self.settings.brow_threshold:.2f}')
         feature=o.primary_features
         if feature is not None:
             if feature.quality_reason:self.details.setText(self.details.text()+'\n'+feature.quality_reason)
             elif feature.yaw is not None and feature.pitch is not None:
                 delta='尚未校准学习姿态' if self.settings.neutral_pitch is None else f'相对俯仰 {feature.pitch-self.settings.neutral_pitch:+.0f}°'
                 self.details.setText(self.details.text()+f'\n当前左右 {feature.yaw:.0f}° · {delta}')
-        if o.head_model_enabled:
-            if o.head_pitch is None:
-                head_text='等待主用户头部姿态'
-            elif self.settings.neutral_head_pitch is None:
-                head_text=f'俯仰 {o.head_pitch:+.0f}° · 请先校准学习姿态'
-            else:
-                difference=(o.head_pitch-self.settings.neutral_head_pitch+180.)%360.-180.
-                head_text=f'俯仰 {o.head_pitch:+.0f}° · 相对校准 {difference:+.0f}°'
-            self.details.setText(self.details.text()+f'\nSemiUHPE 头部：{head_text}')
-        if VISION_PROFILES[self.settings.model_profile].body_model is not None:
-            visible=sum(score >= BODY_POINT_MIN_SCORE for _,_,score in o.body_points)
-            if visible:
-                body=f'{visible} / 17 个关键点'
-            else:
-                body='等待主用户身体姿态'
-            self.details.setText(self.details.text()+f'\n身体姿态：{body}')
+        visible=sum(score >= BODY_POINT_MIN_SCORE for _,_,score in o.body_points)
+        body=f'{visible} / 17 个关键点' if visible else '等待主用户身体姿态'
+        self.details.setText(self.details.text()+f'\n身体姿态：{body}')
         age=max(0.,(now-o.timestamp)*1000) if o.asynchronous else o.inference_ms
         body_speed=f' / 身体 {o.body_ms:.0f} ms' if o.body_ms>0 else ''
         self.performance.setText(f'预览 {self._preview_fps:.0f} 帧/秒 · 显示延迟 {self._preview_delay:.0f} ms · 面部结果 {age:.0f} ms\n'
             f'面部 {o.face_ms:.0f} / 手部 {o.hand_ms:.0f} / 物体 {o.phone_ms:.0f} ms{body_speed} · 检测 {o.face_fps:.1f} / {o.phone_fps:.1f} 次/秒')
+        use_speed = f'\n本帧视线与持机分析 {attention.elapsed_ms:.0f} ms' if attention and attention.elapsed_ms else ''
         self.performance.setToolTip('显示延迟：应用读取画面到界面接收，不含摄像头硬件内部延迟。\n'
             '面部结果：对应画面被读取到现在的时间。\n检测频率依次为面部/手部、物体/身体。')
+        if use_speed:
+            self.performance.setToolTip(self.performance.toolTip()+use_speed)
         focus,visible=self.context();s=self.settings
         common=None
         if self._video_mode:common='视频测试，仅显示结果'
@@ -606,11 +686,12 @@ class CameraPanel(QWidget):
             if not (s.phone_enabled if phone else s.care_enabled):return '开关已关闭'
             if common:return common
             if self.gate.phone_paused if phone else self.gate.care_paused:return '此类提醒已暂缓'
+            if self.behaviors.event_id(kind) in self._announced:return '本次已提醒'
             if phone:
+                if attention is not None and not o.phone_in_use:return status
                 if not o.phone_fresh:return '手机结果未就绪或过期'
                 if not o.phones:return '未识别到手机'
-                if not o.phone_near_hand:
-                    return '已识别手机，未检测到手部或手腕关联' if not o.hands else '已识别手机，手部关联不满足'
+                if attention is None:return '已识别手机，等待视线判断'
                 progress=f'{self.policy.phone_duration:.1f} / {s.phone_seconds} 秒'
             else:
                 if not o.brow_reliable:return feature.quality_reason if feature is not None and feature.quality_reason else '等待主用户的可靠眉部特征'
@@ -620,7 +701,7 @@ class CameraPanel(QWidget):
             if cooldown>0:return f'冷却剩余 {cooldown:.0f} 秒；累计 {progress}'
             return '持续累计 '+progress
         down=head_down(o,s)
-        head_uncalibrated=(s.neutral_head_pitch is None) if o.head_model_enabled else (s.neutral_pitch is None)
+        head_uncalibrated=s.neutral_pitch is None
         head_reason='请先校准学习姿态' if head_uncalibrated else '头部姿态无法判断' if down is None else '持续低头（不等于分心）' if down else '相对学习姿态正常'
         presence={'present':'在位','away':'离位','unknown':'无法判断'}[self.behaviors.state]
         cues=self.visual_cues.latest
