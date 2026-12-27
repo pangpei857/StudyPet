@@ -56,6 +56,48 @@ class ScheduleStoreTests(unittest.TestCase):
         self.assertNotIn(old,[r['id'] for r in self.s.due_reminders(self.now)])
         self.assertIsNone(self.s.add('event','坏日期',start_at='2026-02-30 12:00'))
 
+    def test_unanswered_repeats_survive_restart_and_ring_once_per_occurrence(self):
+        for rule, days in (('daily', 1), ('weekly', 7)):
+            with self.subTest(rule=rule):
+                step = timedelta(days=days)
+                key = self.s.add('event', rule, start_at=self.now + timedelta(minutes=15),
+                                 end_at=self.now + timedelta(hours=1), repeat_rule=rule)
+                self.assertTrue(self.s.mark_reminded(key, self.now))
+                # No acknowledgement, even on the next launch.
+                reopened = ScheduleStore(self.temp.name, clock=lambda: self.now)
+                for cycle in (1, 2, 12):
+                    alarm = self.now + step * cycle
+                    self.assertEqual(reopened.due_reminders(alarm - timedelta(seconds=1)), [])
+                    due = reopened.due_reminders(alarm)
+                    self.assertEqual([r['id'] for r in due], [key])
+                    self.assertEqual(datetime.fromisoformat(due[0]['start_at']), alarm + timedelta(minutes=15))
+                    self.assertEqual(datetime.fromisoformat(due[0]['end_at']), alarm + timedelta(hours=1))
+                    self.assertTrue(reopened.mark_reminded(key, alarm))
+                    self.assertEqual(reopened.due_reminders(alarm), [])
+                    self.assertEqual(len(reopened.items(status='open')), 1)
+                    self.assertEqual(reopened.items(status='done'), [])
+                self.assertTrue(reopened.delete(key))
+
+    def test_snooze_does_not_permanently_mute_repeating_todo_or_replay_backlog(self):
+        key = self.s.add('todo', '背单词', due_at=self.now, repeat_rule='daily')
+        self.s.mark_reminded(key, self.now)
+        self.s.snooze(key, 10, self.now)
+        self.assertEqual(self.s.due_reminders(self.now + timedelta(minutes=9)), [])
+        later = self.now + timedelta(minutes=10)
+        self.assertEqual([r['id'] for r in self.s.due_reminders(later)], [key])
+        self.s.mark_reminded(key, later)
+        self.s.snooze(key, 10, later)
+        self.assertEqual(self.s.due_reminders(self.now + timedelta(days=9, hours=13)), [])
+        next_day = self.now + timedelta(days=10)
+        self.assertEqual([r['id'] for r in self.s.due_reminders(next_day)], [key])
+        self.assertEqual(datetime.fromisoformat(self.s.item(key)['due_at']), next_day)
+        self.s.mark_reminded(key, next_day)
+        self.now = next_day
+        next_key = self.s.acknowledge(key)
+        self.assertEqual([r['id'] for r in self.s.items(status='open')], [next_key])
+        self.assertEqual(self.s.due_reminders(self.now), [])
+        self.assertEqual([r['id'] for r in self.s.due_reminders(self.now + timedelta(days=1))], [next_key])
+
 
 class ScheduleActionTests(unittest.TestCase):
     def test_local_reminder_only_executes_a_single_clear_request(self):
@@ -134,6 +176,65 @@ class ScheduleIntegrationTests(unittest.TestCase):
         self.assertEqual(self.c.pet.bubble.reminder_id,key)
         self.assertTrue(self.c.respond_to_reminder(key,'schedule_done'))
         self.assertEqual(self.c.schedule.item(key)['status'],'done')
+
+    def test_quick_and_full_chat_use_the_same_clock_even_with_a_model_configured(self):
+        from unittest.mock import patch
+        self.c.ensure_chat_panel()
+        panel = self.c.chat_panel
+        self.now = self.now.replace(hour=14, second=59)
+        with patch.object(panel, 'has_model_ready', return_value=True), patch.object(panel.client, 'start') as start:
+            self.assertTrue(panel.send_text('30分钟后不要提醒我喝水', from_quick=True))
+            self.assertEqual(self.c.schedule.open_count(), 0)
+            self.assertTrue(panel.send_text('1分钟后，提醒我喝水'))
+            self.assertTrue(panel.send_text('每天晚上12点提醒我关灯', from_quick=True))
+            start.assert_not_called()
+        water, night = self.c.schedule.items()
+        self.assertEqual(water['title'], '喝水')
+        self.assertEqual(datetime.fromisoformat(water['start_at']), self.now + timedelta(minutes=1))
+        self.assertEqual(datetime.fromisoformat(night['start_at']), datetime(2026,12,4,tzinfo=LOCAL_ZONE))
+        self.now += timedelta(seconds=59)
+        self.c.scan_schedule()
+        self.assertIsNone(self.c.schedule.item(water['id'])['reminded_at'])
+        self.now += timedelta(seconds=1)
+        self.c.scan_schedule()
+        self.assertEqual(self.c.pet.bubble.reminder_id, water['id'])
+
+    def test_unanswered_bubble_does_not_block_next_day(self):
+        key = self.c.schedule.add('event', '每日散步', start_at=self.now, repeat_rule='daily', remind_before_minutes=0)
+        self.c.scan_schedule()
+        self.assertEqual(self.c.pet.bubble.reminder_id, key)
+        self.now += timedelta(days=1)
+        self.c.scan_schedule()
+        self.assertEqual(datetime.fromisoformat(self.c.schedule.item(key)['reminded_at']), self.now)
+        self.assertIn('12-04 10:00', self.c.pet.bubble.raw_text)
+        self.assertTrue(self.c.respond_to_reminder(key, 'schedule_ack'))
+        self.assertEqual(len(self.c.schedule.items(status='open')), 1)
+        self.assertEqual(datetime.fromisoformat(self.c.schedule.items(status='open')[0]['start_at']),
+                         self.now + timedelta(days=1))
+
+    def test_renaming_a_reminder_in_the_editor_preserves_its_precise_deadline(self):
+        from unittest.mock import patch
+        from PySide6.QtWidgets import QDateTimeEdit, QDialog, QLineEdit
+        self.c.show_schedule()
+        panel = self.c.schedule_panel
+        self.assertEqual(panel.when.dateTime().time().second(), 0)
+        start = self.now.replace(minute=1, second=59, microsecond=123456)
+        key = self.c.schedule.add('event', '喝水', start_at=start, end_at=start + timedelta(minutes=3))
+
+        def rename(dialog):
+            when, end = dialog.findChildren(QDateTimeEdit)
+            self.assertTrue(when.text().endswith('10:01:59'))
+            self.assertTrue(end.text().endswith('10:04:59'))
+            title = next(field for field in dialog.findChildren(QLineEdit) if field.text() == '喝水')
+            title.setText('起来喝水')
+            return QDialog.DialogCode.Accepted
+
+        with patch.object(QDialog, 'exec', rename):
+            panel.edit_item(key)
+        item = self.c.schedule.item(key)
+        self.assertEqual(item['title'], '起来喝水')
+        self.assertEqual(datetime.fromisoformat(item['start_at']), start)
+        self.assertEqual(datetime.fromisoformat(item['end_at']), start + timedelta(minutes=3))
 
     def test_desk_chat_without_key_remembers_and_reminds_across_sessions(self):
         self.c.pet.canvas.double_clicked.emit()

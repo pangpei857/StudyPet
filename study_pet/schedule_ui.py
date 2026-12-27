@@ -1,12 +1,28 @@
 """Compact local schedule editor inside Companion Center."""
 from datetime import datetime
-from PySide6.QtCore import Qt,QDateTime,Signal
+from PySide6.QtCore import Qt,QDateTime,QTime,Signal
 from PySide6.QtWidgets import (QCheckBox,QComboBox,QDateTimeEdit,QDialog,QDialogButtonBox,
     QFormLayout,QFrame,QHBoxLayout,QLabel,QLineEdit,QMessageBox,QPushButton,
     QVBoxLayout,QWidget)
 from .history import LOCAL_ZONE
 from .todo_list import TodoList
 from .camera_ui import TimeSpinBox
+
+
+def _next_hour():
+    value = QDateTime.currentDateTime().addSecs(3600)
+    value.setTime(QTime(value.time().hour(), value.time().minute()))
+    return value
+
+
+def _edited_time(editor, original):
+    value = editor.dateTime().toPython().replace(tzinfo=LOCAL_ZONE, microsecond=0)
+    if original:
+        # A title-only edit must not truncate the original subsecond deadline.
+        previous = datetime.fromisoformat(original).astimezone(LOCAL_ZONE)
+        if previous.replace(microsecond=0) == value:
+            return previous
+    return value
 
 
 class SchedulePanel(QWidget):
@@ -38,7 +54,7 @@ class SchedulePanel(QWidget):
         row2=QHBoxLayout();row2.setSpacing(10)
         self.timed=QCheckBox('设置时间');self.timed.setChecked(False);row2.addWidget(self.timed)
         self.when=QDateTimeEdit();self.when.setCalendarPopup(True);self.when.setDisplayFormat('yyyy-MM-dd HH:mm')
-        self.when.setDateTime(QDateTime.currentDateTime().addSecs(3600));self.when.setEnabled(False)
+        self.when.setDateTime(_next_hour());self.when.setEnabled(False)
         self.timed.toggled.connect(self.when.setEnabled);row2.addWidget(self.when)
         self.minutes=TimeSpinBox();self.minutes.setRange(0,1440);self.minutes.setSuffix(' 分钟前');self.minutes.setMinimumWidth(138);row2.addWidget(self.minutes)
         self.kind.currentIndexChanged.connect(lambda i:self.minutes.setValue(15 if i else 0))
@@ -86,14 +102,14 @@ class SchedulePanel(QWidget):
         title=QLineEdit(r['title']);title.setMaxLength(80);form.addRow('标题',title)
         notes=QLineEdit(r['notes']);notes.setMaxLength(300);form.addRow('备注',notes)
         timed=QCheckBox('设置时间');timed.setChecked(bool(r['start_at'] or r['due_at']));form.addRow('',timed)
-        when=QDateTimeEdit();when.setCalendarPopup(True);when.setDisplayFormat('yyyy-MM-dd HH:mm')
+        when=QDateTimeEdit();when.setCalendarPopup(True);when.setDisplayFormat('yyyy-MM-dd HH:mm:ss')
         if r['start_at'] or r['due_at']:
             when.setDateTime(datetime.fromisoformat(r['start_at'] or r['due_at']).astimezone(LOCAL_ZONE).replace(tzinfo=None))
-        else:when.setDateTime(QDateTime.currentDateTime().addSecs(3600))
+        else:when.setDateTime(_next_hour())
         when.setEnabled(timed.isChecked());timed.toggled.connect(when.setEnabled);form.addRow('开始 / 截止',when)
         end_timed=QCheckBox('设置结束时间');end_timed.setChecked(bool(r['end_at']))
         form.addRow('',end_timed)
-        end=QDateTimeEdit();end.setCalendarPopup(True);end.setDisplayFormat('yyyy-MM-dd HH:mm')
+        end=QDateTimeEdit();end.setCalendarPopup(True);end.setDisplayFormat('yyyy-MM-dd HH:mm:ss')
         end.setDateTime(datetime.fromisoformat(r['end_at']).astimezone(LOCAL_ZONE).replace(tzinfo=None)
                         if r['end_at'] else when.dateTime().addSecs(3600))
         end.setEnabled(end_timed.isChecked())
@@ -109,11 +125,11 @@ class SchedulePanel(QWidget):
         buttons=QDialogButtonBox(QDialogButtonBox.StandardButton.Ok|QDialogButtonBox.StandardButton.Cancel)
         buttons.accepted.connect(dialog.accept);buttons.rejected.connect(dialog.reject);form.addRow(buttons)
         if dialog.exec()!=QDialog.DialogCode.Accepted:return
-        value=when.dateTime().toPython().replace(tzinfo=LOCAL_ZONE) if timed.isChecked() else None
+        value=_edited_time(when,r['start_at'] or r['due_at']) if timed.isChecked() else None
         fields={'title':title.text(),'notes':notes.text(),'remind_before_minutes':minutes.value(),
                 'repeat_rule':repeat.currentData(),
                 'start_at':value if r['kind']=='event' else None,
-                'end_at':end.dateTime().toPython().replace(tzinfo=LOCAL_ZONE) if r['kind']=='event' and end_timed.isChecked() else None,
+                'end_at':_edited_time(end,r['end_at']) if r['kind']=='event' and end_timed.isChecked() else None,
                 'due_at':value if r['kind']=='todo' else None}
         if not self.schedule.update(r['id'],**fields):QMessageBox.warning(self,'无法保存','标题或时间无效。')
         else:self.schedule_changed.emit('edit',title.text().strip())

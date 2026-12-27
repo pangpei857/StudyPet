@@ -3,10 +3,14 @@ from contextlib import closing
 from datetime import date, datetime, timedelta, timezone
 import logging
 from pathlib import Path
+import re
 import sqlite3
 from uuid import uuid4
 
 from .history import LOCAL_ZONE, utc_now, stamp
+
+_PERIOD = {'daily': timedelta(days=1), 'weekly': timedelta(days=7)}
+_LATE_WINDOW = timedelta(hours=12)
 
 
 def local_time(value):
@@ -19,13 +23,45 @@ def local_time(value):
     return value.astimezone(timezone.utc)
 
 
+def local_datetime_text(moment):
+    if moment.tzinfo is not None:
+        moment = moment.astimezone(LOCAL_ZONE).replace(tzinfo=None)
+    return moment.isoformat(' ', timespec='auto' if moment.second or moment.microsecond else 'minutes')
+
+
+def validate_local_datetime(value, *, allow_date=False):
+    """Accept a local date/time without silently dropping seconds or trailing input."""
+    if not isinstance(value, str):
+        return None
+    if allow_date and re.fullmatch(r'\d{4}-\d{2}-\d{2}', value):
+        try:
+            return date.fromisoformat(value).isoformat()
+        except ValueError:
+            return None
+    if not re.fullmatch(r'\d{4}-\d{2}-\d{2} \d{2}:\d{2}(?::\d{2}(?:\.\d{1,6})?)?', value):
+        return None
+    try:
+        moment = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    return local_datetime_text(moment)
+
+
+def clock_label(when):
+    return when.strftime('%H:%M:%S' if when.second or when.microsecond else '%H:%M')
+
+
 def display(value):
-    return datetime.fromisoformat(value).astimezone(LOCAL_ZONE).strftime('%m-%d %H:%M') if value else '无日期'
+    if not value:
+        return '无日期'
+    when = local_time(value).astimezone(LOCAL_ZONE)
+    return f'{when:%m-%d} {clock_label(when)}'
 
 
 class ScheduleStore:
     def __init__(self,directory,clock=utc_now):
         self.path=Path(directory)/'schedule.sqlite3';self.clock=clock;self.error='';self.revision=0
+        self.next_reminder_at = None
         self._run(self._schema,None,write=True)
 
     @staticmethod
@@ -143,13 +179,10 @@ class ScheduleStore:
         changed=self._run(lambda c:c.execute("UPDATE schedule_items SET status='done',updated_at=? WHERE id=? AND status='open'",(now,item_id)).rowcount==1,False,write=True)
         if not changed:return None
         target=old['start_at'] or old['due_at']
-        if old['repeat_rule'] in {'daily','weekly'} and target:
-            step=timedelta(days=1 if old['repeat_rule']=='daily' else 7)
+        if old['repeat_rule'] in _PERIOD and target:
+            step=_PERIOD[old['repeat_rule']]
             base_dt=datetime.fromisoformat(target)
-            now_dt=self.clock().astimezone(LOCAL_ZONE)
-            advance=step
-            while base_dt+advance<=now_dt:
-                advance+=step
+            advance=step*max(1, (datetime.fromisoformat(now)-base_dt)//step + 1)
             shift=lambda value:datetime.fromisoformat(value)+advance if value else None
             return self.add(old['kind'],old['title'],start_at=shift(old['start_at']),end_at=shift(old['end_at']),
                 due_at=shift(old['due_at']),remind_before_minutes=old['remind_before_minutes'],
@@ -208,7 +241,7 @@ class ScheduleStore:
             if raw:
                 when=datetime.fromisoformat(raw).astimezone(LOCAL_ZONE)
                 if when.date().isoformat()>cutoff:continue
-                when_str=when.strftime('%Y-%m-%d %H:%M')
+                when_str=f'{when:%Y-%m-%d} {clock_label(when)}'
             else:
                 when_str='无时间'
             repeat={'daily':' 每天','weekly':' 每周'}.get(r['repeat_rule'],'')
@@ -223,19 +256,70 @@ class ScheduleStore:
         query=' '.join(str(query).split()).lower()
         return [r for r in self.items(status='open') if query and (query in r['title'].lower() or r['title'].lower() in query)]
 
-    def due_reminders(self,now=None):
-        now=local_time(now or self.clock());found=[]
-        for r in self.items(status='open'):
-            target=r['start_at'] or r['due_at']
-            if r['snooze_until']:
-                if now>=datetime.fromisoformat(r['snooze_until']):found.append(r)
-            elif target and not r['reminded_at']:
-                target=datetime.fromisoformat(target)
-                if target-timedelta(minutes=r['remind_before_minutes'])<=now<=target+timedelta(hours=12):found.append(r)
-        return found
+    @staticmethod
+    def _advance_repeat(c, row, now, target, first_alarm, step):
+        """Move an unanswered series in place. Ignoring a bubble is not completing a task."""
+        periods = max(0, (now - first_alarm) // step)
+        # Skip expired occurrences after downtime. A snooze belongs to one occurrence only.
+        if now - target - step * periods > _LATE_WINDOW and (periods or not row['snooze_until']):
+            periods += 1
+        if not periods:
+            return row
+        shift = step * periods
+        changes = {key: stamp(datetime.fromisoformat(row[key]) + shift) if row[key] else None
+                   for key in ('start_at', 'end_at', 'due_at')}
+        changes.update(reminded_at=None, snooze_until=None, updated_at=stamp(now))
+        saved = c.execute("""UPDATE schedule_items SET start_at=:start_at, end_at=:end_at,
+            due_at=:due_at, reminded_at=NULL, snooze_until=NULL, updated_at=:updated_at
+            WHERE id=:id AND status='open' AND updated_at=:previous AND snooze_until IS :snooze""",
+            {**changes, 'id': row['id'], 'previous': row['updated_at'], 'snooze': row['snooze_until']})
+        return {**row, **changes} if saved.rowcount else None
+
+    def due_reminders(self, now=None):
+        now = local_time(now or self.clock())
+
+        def scan(c):
+            due = []
+            next_alarm = None
+            # The list view's pagination must never hide a scheduled alarm.
+            rows = c.execute("""SELECT * FROM schedule_items WHERE status='open' AND
+                (snooze_until IS NOT NULL OR ((start_at IS NOT NULL OR due_at IS NOT NULL)
+                 AND (reminded_at IS NULL OR repeat_rule IN ('daily','weekly'))))""").fetchall()
+            for raw in rows:
+                row = dict(raw)
+                target = local_time(row['start_at'] or row['due_at'])
+                lead = timedelta(minutes=row['remind_before_minutes'])
+                step = _PERIOD.get(row['repeat_rule'])
+                if target and step:
+                    row = self._advance_repeat(c, row, now, target, target - lead, step)
+                    if row is None:
+                        continue
+                    target = local_time(row['start_at'] or row['due_at'])
+                if row['snooze_until']:
+                    alarm = local_time(row['snooze_until'])
+                elif row['reminded_at']:
+                    alarm = target - lead + step
+                elif target and now - target <= _LATE_WINDOW:
+                    alarm = target - lead
+                else:
+                    continue
+                if alarm <= now:
+                    due.append(row)
+                elif next_alarm is None or alarm < next_alarm:
+                    next_alarm = alarm
+            due.sort(key=lambda row: (row['start_at'] or row['due_at'] or '9999', row['created_at']))
+            return due, next_alarm, c.total_changes
+
+        due, self.next_reminder_at, changed = self._run(scan, ([], None, 0))
+        if changed:
+            self.revision += 1
+        return due
 
     def mark_reminded(self,item_id,now=None):
-        return self._run(lambda c:c.execute("UPDATE schedule_items SET reminded_at=?,snooze_until=NULL WHERE id=? AND status='open'",(stamp(local_time(now or self.clock())),item_id)).rowcount==1,False,write=True)
+        when = stamp(local_time(now or self.clock()))
+        return self._run(lambda c:c.execute("""UPDATE schedule_items SET reminded_at=?,snooze_until=NULL
+            WHERE id=? AND status='open' AND ((reminded_at IS NULL AND snooze_until IS NULL)
+            OR snooze_until<=?)""",(when,item_id,when)).rowcount==1,False,write=True)
 
     def snooze(self,item_id,minutes=10,now=None):
         if type(minutes) is not int or minutes<1:return False

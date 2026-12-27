@@ -1,7 +1,47 @@
 """Packaged chat protocol check using a loopback fixture, never a paid model."""
 import json
+from datetime import datetime, timedelta
 from pathlib import Path
 import time
+
+
+def _check_reminders(c, panel):
+    """Also exercise the packaged chat-to-SQLite-to-bubble path, without a real alarm."""
+    from .history import LOCAL_ZONE
+
+    original_clock = c.history.clock
+    now = datetime(2026, 12, 31, 14, 0, 59, tzinfo=LOCAL_ZONE)
+    c.history.clock = lambda: now
+    try:
+        assert panel.send_text('30分钟后不要提醒我喝水', from_quick=True)
+        assert not c.schedule.items()
+        assert panel.send_text('1分钟后，提醒我喝水', from_quick=True)
+        water, = c.schedule.items()
+        assert water['title'] == '喝水'
+        assert datetime.fromisoformat(water['start_at']) == now + timedelta(minutes=1)
+        now += timedelta(seconds=59)
+        c.scan_schedule()
+        assert not c.schedule.item(water['id'])['reminded_at']
+        now += timedelta(seconds=1)
+        c.scan_schedule()
+        assert c.pet.bubble.reminder_id == water['id'] and '14:01:59' in c.pet.bubble.raw_text
+        c.pet.dismiss_bubble()
+        for text, days in (('每天晚上12点提醒我睡觉', 1), ('每周五晚上12点提醒我关灯', 7)):
+            assert panel.send_text(text, from_quick=True)
+            event, = c.schedule.find_open_by_title(text[-2:])
+            now = datetime.fromisoformat(event['start_at']).astimezone(LOCAL_ZONE)
+            assert now.hour == now.minute == 0
+            c.scan_schedule()
+            assert c.pet.bubble.reminder_id == event['id']
+            c.pet.dismiss_bubble()  # No acknowledgement.
+            now += timedelta(days=days)
+            c.scan_schedule()
+            assert datetime.fromisoformat(c.schedule.item(event['id'])['reminded_at']) == now
+            assert not c.schedule.due_reminders(now)
+            c.pet.dismiss_bubble()
+            assert c.schedule.delete(event['id'])
+    finally:
+        c.history.clock = original_clock
 
 
 def run(companion,preview=None):
@@ -24,8 +64,6 @@ def run(companion,preview=None):
     assert not p.has_model_ready()
     assert p.send_text('我好累呀学不动了', from_quick=True)
     assert p.chats.turns(p.conversation_id)[-1]['answer']
-    assert p.send_text('30分钟后提醒我喝水', from_quick=True)
-    assert any(item['title']=='喝水' for item in c.schedule.items(status='open'))
     previous_conversations = p.chats.conversations()
     ollama = p.provider_combo.findData('ollama')
     assert ollama >= 0
@@ -38,6 +76,9 @@ def run(companion,preview=None):
         p.base_edit.setText(base);p.key_edit.setText('test-key-not-a-real-secret');assert p.save_config()
         assert p.test_connection();wait_for(lambda:not p.client.busy)
         assert p.chats.conversations() == previous_conversations,'Connection probe must not create a conversation'
+        before = len(server.requests)
+        _check_reminders(c, p)
+        assert not p.client.busy and len(server.requests) == before
         p.composer.setPlainText('我准备复习第三章，应该从哪里开始？');assert p.send();wait_for(lambda:not p.client.busy)
         assert ANSWER in p.transcript.toPlainText()
         assert 'TEST_REASONING' not in p.transcript.toPlainText()
@@ -70,5 +111,6 @@ def run(companion,preview=None):
     if preview:
         Path(preview).with_suffix('.json').write_text(json.dumps({'passed':True,'transport':'local DeepSeek-compatible fixture',
             'streaming':True,'stop_preserves_partial':True,'plan_edit_and_handoff':True,
+            'reminders':{'negation':True,'title':True,'midnight':True,'full_minute':True,'daily':True,'weekly':True},
             'credentials_encrypted':True,'https_backend':True,'real_deepseek_model_called':False},indent=2),encoding='utf-8')
     print('PASS: chat streaming, encrypted key, probe, plan editing, explicit task handoff, stop, local persistence, TLS backend',flush=True)

@@ -1,25 +1,15 @@
 """Zero-model offline companion responder and natural-language desk command handler."""
-from datetime import datetime, timedelta
+from datetime import datetime
 import json
 import re
 
-from .desk_commands import _number, desk_command
+from .desk_commands import _number, desk_command, negated_reminder
 from .history import LOCAL_ZONE
 from .support_dialogue import support_reply
 
 
 _NUM = r'(?:[0-9]{1,3}|[零一二两三四五六七八九十]{1,3})'
 
-_REL_REMINDER = re.compile(
-    rf'^(?:请|帮我|麻烦)?(?:(?:(?P<half>半)\s*(?:个)?小时)|(?P<val>{_NUM})\s*(?P<unit>分钟|分|小时|个小时))'
-    rf'(?:以?后|之后)\s*(?:提醒我|叫我|通知我|喊我)?\s*(?P<title>.{{0,80}})$'
-)
-_REPEAT_REMINDER = re.compile(
-    rf'^(?:请|帮我)?(?P<freq>每天|每日|每周[一二三四五六日天])\s*'
-    rf'(?P<period>凌晨|早上|上午|中午|下午|晚上)?\s*'
-    rf'(?P<hour>{_NUM})(?:(?:点|时)(?:(?P<half>半)|(?P<minute>{_NUM})分?)?|[:：](?P<digital>[0-9]{{2}}))'
-    rf'[，, ]*(?:提醒我|叫我|我要)?\s*(?P<title>.{{2,80}})$'
-)
 _FOCUS_CMD = re.compile(
     rf'^(?:请|帮我|给我)?(?:开始专注|专注|来个番茄钟?|开启番茄钟?|学习计时)\s*'
     rf'(?:(?P<mins>{_NUM})\s*(?:分钟|分))?\s*(?P<title>.{{0,60}})$'
@@ -50,25 +40,6 @@ def _parse_int(text):
 
 def _strip_polite(text):
     return str(text or '').strip().rstrip('。！!~～').strip()
-
-
-def _parse_hour(period, hour_text, half, minute_text, digital):
-    hour = _parse_int(hour_text)
-    minute = 30 if half else _parse_int(minute_text or digital or '0')
-    if not (0 <= hour <= 23 and 0 <= minute <= 59):
-        return None
-    if period in ('下午', '晚上') and hour < 12:
-        hour += 12
-    elif period == '凌晨' and hour == 12:
-        hour = 0
-    elif period == '中午' and hour in (1, 2):
-        hour += 12
-    return hour, minute
-
-
-def _next_weekday(base_date, target_weekday):
-    delta = (target_weekday - base_date.weekday()) % 7
-    return base_date + timedelta(days=delta)
 
 
 def _tone_prefix(persona):
@@ -115,10 +86,17 @@ def _try_tool_command(text, now, tool_executor, local_command, context, today_st
     prefix = _tone_prefix(persona)
     tail = _tone_tail(persona)
 
-    # 1. Existing strict desk_command (exact date/time reminders, preferences, simple todos)
-    legacy = desk_command(text, now)
-    if legacy and local_command:
-        outcome = local_command(legacy)
+    if negated_reminder(text):
+        return {'answer': '好的，这次没有新建提醒，已有的安排保持不变。', 'mood': 'idle',
+                'receipts': [], 'plan': None}
+
+    action = desk_command(text, now)
+    if action and (local_command or (action['type'] == 'add_event' and tool_executor)):
+        if local_command:
+            outcome = local_command(action)
+        else:
+            args = {key: value for key, value in action.items() if key != 'type'}
+            outcome = tool_executor('create_schedule', {'kind': 'event', **args})
         if isinstance(outcome, dict):
             msg = str(outcome.get('message', ''))
             if outcome.get('receipt'):
@@ -130,57 +108,7 @@ def _try_tool_command(text, now, tool_executor, local_command, context, today_st
     if not tool_executor:
         return None
 
-    # 2. Relative-time reminders: "30分钟后提醒我喝水" / "半小时后叫我休息"
-    m_rel = _REL_REMINDER.match(text)
-    if m_rel:
-        if m_rel.group('half'):
-            delta = timedelta(minutes=30)
-        else:
-            val = _parse_int(m_rel.group('val'))
-            if val <= 0 or val > 720:
-                return None
-            unit = m_rel.group('unit')
-            delta = timedelta(hours=val) if '小时' in unit else timedelta(minutes=val)
-        title = (m_rel.group('title') or '').strip() or '休息活动一下'
-        target = (now.astimezone(LOCAL_ZONE) + delta).strftime('%Y-%m-%d %H:%M')
-        outcome = tool_executor('create_schedule', {
-            'kind': 'event', 'title': title[:80], 'start_at': target, 'remind_minutes': 0,
-        })
-        if outcome.get('receipt'):
-            receipts.append(outcome['receipt'])
-        return {'answer': f'{prefix}好呀，{outcome.get("message", "已记下提醒。")}{tail}', 'mood': 'encourage', 'receipts': receipts, 'plan': None}
-
-    # 3. Repeating reminders: "每天早上8点提醒我背单词" / "每周一下午3点开组会"
-    m_rep = _REPEAT_REMINDER.match(text)
-    if m_rep:
-        hm = _parse_hour(m_rep.group('period'), m_rep.group('hour'), m_rep.group('half'), m_rep.group('minute'), m_rep.group('digital'))
-        if hm is not None:
-            hour, minute = hm
-            local_now = now.astimezone(LOCAL_ZONE)
-            freq = m_rep.group('freq')
-            if freq in ('每天', '每日'):
-                repeat = 'daily'
-                day = local_now.date()
-                cand = datetime(day.year, day.month, day.day, hour, minute, tzinfo=LOCAL_ZONE)
-                if cand <= local_now:
-                    day += timedelta(days=1)
-            else:
-                repeat = 'weekly'
-                wd_map = {'一': 0, '二': 1, '三': 2, '四': 3, '五': 4, '六': 5, '日': 6, '天': 6}
-                day = _next_weekday(local_now.date(), wd_map[freq[-1]])
-                cand = datetime(day.year, day.month, day.day, hour, minute, tzinfo=LOCAL_ZONE)
-                if cand <= local_now:
-                    day += timedelta(days=7)
-            title = m_rep.group('title').strip()
-            start_at = f'{day} {hour:02}:{minute:02}'
-            outcome = tool_executor('create_schedule', {
-                'kind': 'event', 'title': title[:80], 'start_at': start_at, 'remind_minutes': 0, 'repeat': repeat,
-            })
-            if outcome.get('receipt'):
-                receipts.append(outcome['receipt'])
-            return {'answer': f'{prefix}{outcome.get("message", "已加入重复提醒。")}{tail}', 'mood': 'encourage', 'receipts': receipts, 'plan': None}
-
-    # 4. Schedule / todo listing
+    # Schedule / todo listing
     m_query = _SCHEDULE_QUERY.match(text)
     if m_query:
         token = m_query.group(1) or ''
@@ -189,7 +117,7 @@ def _try_tool_command(text, now, tool_executor, local_command, context, today_st
         outcome = tool_executor('list_schedules', {'range': rng})
         return {'answer': outcome.get('message') or '目前还没有未完成的安排。', 'mood': 'idle', 'receipts': [], 'plan': None}
 
-    # 5. Today's study progress query
+    # Today's study progress query
     if _PROGRESS_QUERY.match(text):
         stats = today_stats or {}
         completed = int(stats.get('completed', 0))
@@ -207,7 +135,7 @@ def _try_tool_command(text, now, tool_executor, local_command, context, today_st
             parts.append('随时可以告诉我“开始专注25分钟 背单词”直接开计时～')
         return {'answer': '\n'.join(parts), 'mood': 'encourage' if completed > 0 else 'idle', 'receipts': [], 'plan': None}
 
-    # 6. Start focus session
+    # Start focus session
     m_focus = _FOCUS_CMD_ALT.match(text) or _FOCUS_CMD.match(text)
     if m_focus:
         mins = _parse_int(m_focus.group('mins')) if m_focus.group('mins') else int((context or {}).get('planned_minutes') or 25)
@@ -216,7 +144,7 @@ def _try_tool_command(text, now, tool_executor, local_command, context, today_st
         outcome = tool_executor('start_focus', {'title': title[:80], 'minutes': mins})
         return {'answer': f'{prefix}{outcome.get("message", "已开始专注。")}{tail}', 'mood': 'encourage' if outcome.get('ok') else 'care', 'receipts': [], 'plan': None}
 
-    # 7. Add todo (flexible phrasing)
+    # Add todo (flexible phrasing)
     m_todo = _TODO_ADD.match(text)
     if m_todo:
         title = m_todo.group(1).strip()
@@ -225,7 +153,7 @@ def _try_tool_command(text, now, tool_executor, local_command, context, today_st
             receipts.append(outcome['receipt'])
         return {'answer': f'{prefix}{outcome.get("message", "已记入待办。")}{tail}', 'mood': 'encourage', 'receipts': receipts, 'plan': None}
 
-    # 8. Complete todo/event
+    # Complete todo/event
     if any(k in text for k in ('完成了', '做完了', '标记完成', '标记为完成', '划掉', '勾掉')):
         m_done = _TODO_DONE.match(text)
         if m_done:
@@ -237,7 +165,7 @@ def _try_tool_command(text, now, tool_executor, local_command, context, today_st
                         receipts.append(outcome['receipt'])
                     return {'answer': f'{prefix}太棒啦，{outcome.get("message", "已标记完成！")}{tail}', 'mood': 'encourage', 'receipts': receipts, 'plan': None}
 
-    # 9. Delete todo/event
+    # Delete todo/event
     m_del = _TODO_DEL.match(text)
     if m_del:
         target = m_del.group(1).strip()
@@ -248,7 +176,7 @@ def _try_tool_command(text, now, tool_executor, local_command, context, today_st
                     receipts.append(outcome['receipt'])
                 return {'answer': f'{prefix}{outcome.get("message", "已删除。")}{tail}', 'mood': 'idle', 'receipts': receipts, 'plan': None}
 
-    # 10. Nickname update
+    # Nickname update
     m_name = _NAME_CMD.match(text)
     if m_name:
         new_name = m_name.group(1).strip()

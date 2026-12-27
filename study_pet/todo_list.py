@@ -6,6 +6,7 @@ from PySide6.QtWidgets import (QCheckBox, QFrame, QHBoxLayout, QLabel, QMenu, QP
     QScrollArea, QSizePolicy, QVBoxLayout, QWidget)
 
 from .history import LOCAL_ZONE
+from .schedule import clock_label
 
 
 class _TodoCheckBox(QCheckBox):
@@ -166,7 +167,7 @@ class TodoList(QScrollArea):
         details = []
         if when:
             day = '今天' if when.date() == self.now.date() else when.strftime('%m-%d')
-            details.append(('日程 ' if row['kind'] == 'event' else '截止 ') + day + when.strftime(' %H:%M'))
+            details.append(('日程 ' if row['kind'] == 'event' else '截止 ') + day + ' ' + clock_label(when))
             if not self.compact:
                 minutes = row['remind_before_minutes']
                 details.append(f'提前 {minutes} 分钟提醒' if minutes else '到点提醒')

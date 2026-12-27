@@ -1670,7 +1670,7 @@ class Companion(CareDelivery):
         self.long_memory=LongTermMemory(store.path.parent);self.summary_service.memory=self.long_memory
         self.persona=PersonaProfile(store.path.parent,clock=lambda:self.history.clock())
         self.memory_panel=None
-        self.schedule=ScheduleStore(store.path.parent)
+        self.schedule=ScheduleStore(store.path.parent,clock=lambda:self.history.clock())
         self.schedule.import_legacy_todos(self.long_memory)
         self.tool_runner=ChatToolRunner(
             self.schedule,self.long_memory,clock=lambda:self.history.clock(),
@@ -1685,7 +1685,10 @@ class Companion(CareDelivery):
         self._todo_count_rev=-1
         self.schedule_reminders_enabled=store.get('schedule_reminders_enabled',True) is not False
         self._last_schedule_scan=-float('inf')
+        self._schedule_scan_revision=-1
+        self._next_schedule_scan_at=0
         self._schedule_bubble_id=None
+        self._schedule_bubble_at=0
         self._history_id=None;self._history_saved_elapsed=0.;self._last_checkpoint=-float('inf')
         self.reminder_gate=ReminderGate()
         self.coach=ProactiveCoach(store.get('proactive',{}),clock=lambda:self.session.clock())
@@ -3216,18 +3219,33 @@ class Companion(CareDelivery):
 
     def scan_schedule(self):
         now_clock=self.session.clock()
-        if now_clock-self._last_schedule_scan<10:return
+        now=self.history.clock()
+        # Keep the regular ten-second poll, but wake on the first tick at a known
+        # alarm time or after a schedule edit, including a wall-clock jump.
+        if (now_clock-self._last_schedule_scan<10 and now.timestamp()<self._next_schedule_scan_at
+                and self._schedule_scan_revision==self.schedule.revision):return
         self._last_schedule_scan=now_clock
+        self._next_schedule_scan_at=now.timestamp()+10
+        self._schedule_scan_revision=self.schedule.revision
         act=self.activity_now()
         if not self.schedule_reminders_enabled or (act and (act.in_meeting or act.actively_typing or act.deep_thinking)):return
-        if self._schedule_bubble_id is not None and self.pet.bubble.isVisible() and self.pet.bubble.reminder_kind=='schedule_due':
+        active=(self._schedule_bubble_id is not None and self.pet.bubble.isVisible()
+                and self.pet.bubble.reminder_kind=='schedule_due')
+        if active and now.timestamp()-self._schedule_bubble_at<20:return
+        due=self.schedule.due_reminders(now=now)
+        if self.schedule.next_reminder_at:
+            self._next_schedule_scan_at=min(self._next_schedule_scan_at,self.schedule.next_reminder_at.timestamp())
+        if not due:
+            if self.schedule.revision!=self._schedule_scan_revision:self._refresh_schedule_views()
             return
-        due=self.schedule.due_reminders(now=self.history.clock())
-        if not due:return
-        item=due[0];now=self.history.clock()
+        # Only replace an expired bubble when there is another alarm. Hovering
+        # still pauses normal dismissal, even after the machine has slept.
+        if active:self.pet.dismiss_bubble()
+        item=due[0]
         if not self.schedule.mark_reminded(item['id'],now):return
         self.record_decision('schedule_due','schedule','A3')
         self._schedule_bubble_id=item['id']
+        self._schedule_bubble_at=now.timestamp()
         target=item['start_at'] or item['due_at']
         label='日程提醒' if item['kind']=='event' else '待办提醒'
         minutes=max(0,int((parse(target)-now).total_seconds()//60))

@@ -5,6 +5,8 @@ import json
 import re
 from urllib.parse import urlsplit,urlunsplit
 from .history import LOCAL_ZONE
+from .desk_commands import negated_reminder
+from .schedule import validate_local_datetime
 
 DEFAULT_BASE='https://api.deepseek.com'
 DEFAULT_MODEL='deepseek-flash'
@@ -283,7 +285,7 @@ def _is_deepseek_host(base):
 def explicit_reminder_request(text):
     """Recognize direct or natural schedule/reminder requests without matching questions."""
     value=str(text or '').strip()
-    if not value or re.search(r'[?？]|(?:吗|么|呢)[。！!]?$|怎么|如何|怎样|如果|假如|举例|比如|要不要|是否|会不会|不要提醒|不用提醒',value):
+    if not value or negated_reminder(value) or re.search(r'[?？]|(?:吗|么|呢)[。！!]?$|怎么|如何|怎样|如果|假如|举例|比如|要不要|是否|会不会',value):
         return False
     if re.search(r'(?:设|设置|定|创建|加|添加)(?:个|一个|一下)?(?:定时)?提醒|提醒我|叫我|喊我|别忘了|记得提醒|记一下',value):
         return True
@@ -317,7 +319,7 @@ def validate_action(data):
         if len(title)<2:return None
         result={'type':kind,'title':title}
         if 'due_at' in data:
-            due=_valid_local_date(data['due_at'],date_only=True)
+            due=validate_local_datetime(data['due_at'],allow_date=True)
             if not due:return None
             result['due_at']=due
         if 'remind_minutes' in data:
@@ -327,11 +329,11 @@ def validate_action(data):
         return result
     if kind=='add_event':
         title=' '.join(str(data.get('title','')).split())[:80]
-        start=_valid_local_date(data.get('start_at'))
+        start=validate_local_datetime(data.get('start_at'))
         if len(title)<2 or not start:return None
         result={'type':kind,'title':title,'start_at':start}
         if 'end_at' in data:
-            end=_valid_local_date(data['end_at'])
+            end=validate_local_datetime(data['end_at'])
             if not end or end<=start:return None
             result['end_at']=end
         if 'remind_minutes' in data:
@@ -347,7 +349,7 @@ def validate_action(data):
         return {'type':kind,'title':title} if len(title)>=2 else None
     if kind=='query_schedule':
         value=data.get('range')
-        if isinstance(value,str) and (value in {'today','tomorrow','week'} or _valid_local_date(value,date_only=True)==value):
+        if isinstance(value,str) and (value in {'today','tomorrow','week'} or validate_local_datetime(value,allow_date=True)==value):
             return {'type':kind,'range':value}
         return None
     if kind=='start_focus':
@@ -373,15 +375,6 @@ def action_label(action):
     if kind=='query_history':
         return '查看学习记录：'+{'today':'今天','yesterday':'昨天'}.get(action['day'],action['day'])
     return ('记住偏好：' if action['kind']=='preference' else '记下待解决：')+action['content']
-
-
-def _valid_local_date(value,date_only=False):
-    if not isinstance(value,str):return None
-    fmt='%Y-%m-%d' if date_only and len(value)==10 else '%Y-%m-%d %H:%M'
-    if not re.fullmatch(r'\d{4}-\d{2}-\d{2}' + (r' \d{2}:\d{2}' if fmt.endswith('%H:%M') else ''),value):return None
-    try:datetime.strptime(value,fmt)
-    except ValueError:return None
-    return value
 
 
 def build_messages(turns,user_text,context=None,purpose='chat',*,support_memory=None,long_memory=None,

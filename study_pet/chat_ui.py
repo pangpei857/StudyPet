@@ -13,6 +13,7 @@ from PySide6.QtWidgets import (QAbstractItemView,QCheckBox,QComboBox,QFormLayout
 from .chat_core import (CHAT_TOOLS,ChatConfig,MAX_INPUT,PROVIDER_PRESETS,build_messages,detect_provider_preset,
     endpoint_label,is_local_endpoint,redact_context,parse_plan,plan_text,parse_actions,action_label,explicit_reminder_request)
 from .history import LOCAL_ZONE
+from .desk_commands import desk_command, negated_reminder
 from .chat_network import ChatClient,LocalModelProbe
 from .chat_store import ChatStore
 from .secrets import KeyVault
@@ -632,12 +633,12 @@ class ChatPanel(QWidget):
         if self.client.busy or self._speech_action=='capture':return False
         text=str(raw_text).strip();purpose=purpose or 'chat'
         if not text:return False
-        if purpose=='chat' and self.local_responder and pause_request(text):
+        if purpose=='chat' and self.local_responder and (pause_request(text) or negated_reminder(text)):
             return self.run_local_responder(text,clear_composer=not from_quick)
-        if purpose=='chat' and self.local_command and not (self.tool_executor and self.has_model_ready()):
-            from .desk_commands import desk_command
+        if purpose=='chat' and self.local_command:
             action=desk_command(text,self.clock())
-            if action:
+            # A single clear reminder uses the send time even with a model connected.
+            if action and (action['type']=='add_event' or not (self.tool_executor and self.has_model_ready())):
                 return self.run_local_command(text,action,clear_composer=not from_quick)
         if self.store.get('model_privacy')=='rules':
             if self.local_responder is not None:
@@ -833,12 +834,16 @@ class ChatPanel(QWidget):
         tool_messages=[]
         summaries=[]
         round_tools=[]
+        user_text=next((turn['user_text'] for turn in self._turns if turn['id']==self._turn_id),'')
         for call in calls[:6]:
             fn=call.get('function') or {}
             tool_name=fn.get('name','')
             round_tools.append(tool_name)
             self._turn_tool_names.append(tool_name)
-            outcome=self.tool_executor(tool_name,fn.get('arguments','{}'))
+            if str(tool_name).strip() in {'create_schedule','update_schedule'} and negated_reminder(user_text):
+                outcome={'ok':False,'message':'用户没有要求新建或修改提醒。'}
+            else:
+                outcome=self.tool_executor(tool_name,fn.get('arguments','{}'))
             if outcome.get('receipt'):
                 self._turn_receipts.setdefault(self._turn_id,[]).append(outcome['receipt'])
             summaries.append(outcome.get('message',''))

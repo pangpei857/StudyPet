@@ -1,11 +1,10 @@
 """Validated tool execution and lossless undo for schedule, focus, and memory actions."""
-from datetime import date, datetime, timedelta
+from datetime import date, timedelta
 import json
-import re
 from uuid import uuid4
 
 from .history import LOCAL_ZONE
-from .schedule import display as schedule_display, local_time as schedule_local_time
+from .schedule import display as schedule_display, local_time as schedule_local_time, validate_local_datetime
 
 
 def _clean_text(value, limit=80):
@@ -13,23 +12,12 @@ def _clean_text(value, limit=80):
 
 
 def _normalize_datetime(value, *, default_hour=None):
-    """Validate 'YYYY-MM-DD HH:MM' or 'YYYY-MM-DD', optionally appending a default time."""
     if not isinstance(value, str):
         return None
-    text = value.strip().replace('T', ' ')[:16]
-    if re.fullmatch(r'\d{4}-\d{2}-\d{2}', text):
-        try:
-            datetime.strptime(text, '%Y-%m-%d')
-        except ValueError:
-            return None
-        return f'{text} {default_hour}' if default_hour else text
-    if re.fullmatch(r'\d{4}-\d{2}-\d{2} \d{2}:\d{2}', text):
-        try:
-            datetime.strptime(text, '%Y-%m-%d %H:%M')
-        except ValueError:
-            return None
-        return text
-    return None
+    text = validate_local_datetime(value.strip().replace('T', ' '), allow_date=True)
+    if text and len(text) == 10 and default_hour:
+        return f'{text} {default_hour}'
+    return text
 
 
 def _timing_label(remind_minutes):
@@ -162,7 +150,7 @@ class ChatToolRunner:
             if existing:
                 return {
                     'ok': True,
-                    'message': f'已有相同日程：{start_at} {title}，未重复创建。',
+                    'message': f'已有相同日程：{start_at.partition(".")[0]} {title}，未重复创建。',
                     'data': {'id': existing[0]['id'][:8], 'duplicate': True},
                     'receipt': None,
                 }
@@ -173,7 +161,7 @@ class ChatToolRunner:
             if not key:
                 return {'ok': False, 'message': '日程保存失败。', 'receipt': None}
             self.on_schedule_change('add', title)
-            label = f'已加入日程：{start_at} {title}（{_timing_label(remind)}{_repeat_label(repeat)}）'
+            label = f'已加入日程：{start_at.partition(".")[0]} {title}（{_timing_label(remind)}{_repeat_label(repeat)}）'
             receipt = self._make_receipt(label, 'delete_created', {'schedule_id': key, 'title': title, 'is_todo': False})
             return {'ok': True, 'message': label, 'data': {'id': key[:8], 'start_at': start_at, 'title': title}, 'receipt': receipt}
 
@@ -208,7 +196,7 @@ class ChatToolRunner:
         if not key:
             return {'ok': False, 'message': '待办保存失败。', 'receipt': None}
         self.on_schedule_change('add', title)
-        when_part = f'（{due_at} {_timing_label(remind)}{_repeat_label(repeat)}）' if due_at else ''
+        when_part = f'（{due_at.partition(".")[0]} {_timing_label(remind)}{_repeat_label(repeat)}）' if due_at else ''
         label = f'已加入待办：{title}{when_part}'
         receipt = self._make_receipt(label, 'delete_created', {'schedule_id': key, 'title': title, 'is_todo': True})
         return {'ok': True, 'message': label, 'data': {'id': key[:8], 'due_at': due_at, 'title': title}, 'receipt': receipt}
