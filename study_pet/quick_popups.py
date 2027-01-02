@@ -286,6 +286,13 @@ class QuickChatPopup(_FloatingCard):
         self.transcript.setOpenLinks(False)
         self.transcript.setOpenExternalLinks(False)
         self.body.addWidget(self.transcript, 1)
+        self.invitation = QLabel()
+        self.invitation.setObjectName('quickHint')
+        self.invitation.setTextFormat(Qt.TextFormat.PlainText)
+        self.invitation.setWordWrap(True)
+        self.invitation.hide()
+        self.body.addWidget(self.invitation)
+        self.casual_turn = None
 
         self.receipt_area = QWidget(self.card)
         self.receipt_layout = QVBoxLayout(self.receipt_area)
@@ -341,6 +348,7 @@ class QuickChatPopup(_FloatingCard):
         self.sync_from_panel()
 
     def _new_conversation(self):
+        self.end_invitation()
         self.chat_panel.new_conversation()
         self.composer.setFocus()
 
@@ -351,6 +359,21 @@ class QuickChatPopup(_FloatingCard):
     def _open_config(self):
         self.hide()
         self.open_config_requested.emit()
+
+    def invite(self, question):
+        if self.composer.toPlainText().strip():
+            return
+        self.casual_turn = 0
+        self.invitation.setText(question)
+        self.invitation.show()
+
+    def end_invitation(self):
+        self.casual_turn = None
+        self.invitation.hide()
+
+    def hideEvent(self, event):
+        self.end_invitation()
+        super().hideEvent(event)
 
     def _on_send_clicked(self):
         if self.chat_panel.client.busy:
@@ -371,6 +394,11 @@ class QuickChatPopup(_FloatingCard):
         ok = self.chat_panel.send_text(text, purpose='chat', from_quick=True)
         if ok:
             self.composer.clear()
+            if self.casual_turn is not None:
+                self.invitation.hide()
+                self.casual_turn += 1
+                if self.casual_turn >= 3:
+                    self.end_invitation()
         self.sync_from_panel()
         return ok
 

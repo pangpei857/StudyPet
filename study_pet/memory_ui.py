@@ -30,6 +30,8 @@ def _split_items(text):
 
 class MemoryPanel(QWidget):
     persona_changed = Signal()
+    memory_erased = Signal()
+    memory_changed = Signal()
 
     def __init__(self, memory, persona=None):
         super().__init__()
@@ -250,6 +252,8 @@ class MemoryPanel(QWidget):
 
     def toggle_enabled(self, enabled):
         self.memory.set_enabled(enabled)
+        if not enabled:self.memory_erased.emit()
+        self.memory_changed.emit()
         self.refresh_data()
 
     def refresh_data(self, *args):
@@ -324,4 +328,5 @@ class MemoryPanel(QWidget):
             QMessageBox.StandardButton.No,
         ) == QMessageBox.StandardButton.Yes:
             self.memory.clear()
+            self.memory_erased.emit()
             self.refresh_data()

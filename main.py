@@ -109,6 +109,8 @@ def main():
     parser.add_argument("--smoke-test",action="store_true")
     parser.add_argument('--vision-smoke-test',action='store_true')
     parser.add_argument('--companion-smoke-test',action='store_true')
+    parser.add_argument('--company-smoke-test', action='store_true',
+                        help='Check sensor-free invitations in a temporary local profile')
     parser.add_argument('--chat-smoke-test',action='store_true')
     parser.add_argument('--music-smoke-test',action='store_true')
     parser.add_argument('--upgrade-smoke-test',action='store_true',help='Verify proactive rest, behavior records and study summaries in an isolated profile')
@@ -124,7 +126,7 @@ def main():
     app.setQuitOnLastWindowClosed(False)
     apply_theme(app)
     app.setWindowIcon(pet_icon())
-    testing=args.audio_smoke_test or args.smoke_test or args.vision_smoke_test or args.companion_smoke_test or args.chat_smoke_test or args.music_smoke_test or args.upgrade_smoke_test
+    testing=args.audio_smoke_test or args.smoke_test or args.vision_smoke_test or args.companion_smoke_test or args.chat_smoke_test or args.music_smoke_test or args.upgrade_smoke_test or args.company_smoke_test
     temporary=tempfile.TemporaryDirectory(prefix="momo-smoke-") if testing else None
     directory=Path(temporary.name) if temporary else (args.profile_dir.resolve() if args.profile_dir else Path(QStandardPaths.writableLocation(QStandardPaths.StandardLocation.AppLocalDataLocation)))
     directory.mkdir(parents=True,exist_ok=True)
@@ -175,6 +177,9 @@ def main():
                 elif args.chat_smoke_test:
                     from study_pet.chat_smoke import run
                     run(companion,args.preview_path)
+                elif args.company_smoke_test:
+                    from study_pet.company_smoke import run
+                    run(companion,args.preview_path)
                 elif args.companion_smoke_test:
                     from study_pet.companion_smoke import run
                     run(companion,args.preview_path)
@@ -214,7 +219,7 @@ def main():
 if __name__=="__main__":
     try:sys.exit(main())
     except Exception:
-        if any(flag in sys.argv for flag in ('--audio-smoke-test','--smoke-test','--vision-smoke-test','--companion-smoke-test','--chat-smoke-test','--music-smoke-test','--upgrade-smoke-test')):
+        if any(flag in sys.argv for flag in ('--audio-smoke-test','--smoke-test','--vision-smoke-test','--companion-smoke-test','--chat-smoke-test','--music-smoke-test','--upgrade-smoke-test','--company-smoke-test')):
             raise
         logging.exception("桌宠启动失败")
         from PySide6.QtWidgets import QMessageBox

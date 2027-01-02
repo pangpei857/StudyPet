@@ -1,5 +1,5 @@
 """Tests for zero-API offline companion chat, local LLM no-key transport, and provider presets."""
-from datetime import datetime
+from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
@@ -200,6 +200,31 @@ class OfflineCompanionIntegrationTests(unittest.TestCase):
         # 6. Progress query summarizes live focus
         self.assertTrue(panel.send_text('今天学了多久', from_quick=True))
         self.assertIn('刷线性代数题', panel.chats.turns(panel.conversation_id)[-1]['answer'])
+
+    def test_offline_progress_matches_completed_minutes_on_panel(self):
+        self.store.record(25 * 60 + 59, True)
+        self.c.refresh()
+        self.assertIn('已专注 25 分钟 · 完成 1 轮', self.c.panel.summary.text())
+
+        self.c.show_quick_chat()
+        panel = self.c.chat_panel
+        self.assertTrue(panel.send_text('今天学了多久', from_quick=True))
+        answer = panel.chats.turns(panel.conversation_id)[-1]['answer']
+        self.assertIn('完成 1 轮专注，累计约 25 分钟', answer)
+
+    def test_offline_progress_counts_live_time_once_between_checkpoints(self):
+        self.c.session.clock = lambda: self.fixed_now.timestamp()
+        self.c.session.wall_clock = lambda: self.fixed_now
+        self.c.begin()
+        self.fixed_now += timedelta(seconds=115)
+        self.c.checkpoint_round(force=True)
+        self.fixed_now += timedelta(seconds=6)
+        self.c.refresh()
+        self.assertIn('已专注 2 分钟 · 完成 0 轮', self.c.panel.summary.text())
+
+        answer = self.c.respond_offline_chat('今天学了多久')['answer']
+        self.assertIn('完成 0 轮专注，累计约 2 分钟', answer)
+        self.assertEqual(self.store.today()['seconds'], 115)
 
     def test_switching_to_local_ollama_works_without_key_and_hides_banner(self):
         self.c.show_quick_chat()

@@ -456,7 +456,7 @@ class SessionCard(QDialog):
     """Modeless end-of-round note, bound to a specific completed session."""
     timing_submitted = Signal(str)
 
-    def __init__(self, service, record, parent=None):
+    def __init__(self, service, record, parent=None, *, encouragement=''):
         super().__init__(parent, Qt.WindowType.Tool | Qt.WindowType.WindowStaysOnTopHint)
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
@@ -471,6 +471,11 @@ class SessionCard(QDialog):
         title.setWordWrap(True)
         title.setObjectName('sectionTitle')
         layout.addWidget(title)
+        if encouragement:
+            line = QLabel(encouragement)
+            line.setObjectName('muted')
+            line.setWordWrap(True)
+            layout.addWidget(line)
         visual = facts['visual']
         rhythm = ('可观测在位 ' + duration_text(visual['presence']) if visual['known_seconds']
                   else '本轮按计时记录，未使用在位估算。')

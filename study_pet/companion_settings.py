@@ -9,6 +9,7 @@ from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QFormLayout, QFram
 
 from .persona_profile import ROLE_PRESETS
 from .care_strategy import MODE_LABELS
+from .daily_company import NAMES, PACE
 from .support_policy import MOMENTS, STRATEGIES, TIMING_RATINGS
 from .history import KIND_LABELS, RESPONSE_LABELS
 
@@ -113,6 +114,7 @@ class CompanionSettings(QDialog):
         water.addWidget(self.hydrate_minutes)
         mode_box.addLayout(water)
         layout.addWidget(mode_card)
+        layout.addWidget(self._company_card())
         privacy = QFrame()
         privacy.setObjectName('card')
         models = QVBoxLayout(privacy)
@@ -257,6 +259,7 @@ class CompanionSettings(QDialog):
         self.remember = QCheckBox('在本机记住我的陪伴反馈')
         mem_box.addWidget(self.remember)
         note = QLabel('轮末可选填最近一次提醒来得早还是晚，下次在相似情境调整等待。“有用”和“没帮上”会影响先给哪种提示。'
+                      '日常邀约也会参考你愿意回应或跳过的类型，近 21 天的反馈逐渐淡出。'
                       '未回应只在一小时内减少打扰。关闭后暂停记录和使用，已有反馈可在此查看或清除。')
         note.setObjectName('muted')
         note.setWordWrap(True)
@@ -327,6 +330,57 @@ class CompanionSettings(QDialog):
         refresh.clicked.connect(self.refresh_memory)
         close.clicked.connect(self.hide)
         self.refresh_memory()
+
+    def _company_card(self):
+        card = QFrame()
+        card.setObjectName('card')
+        box = QVBoxLayout(card)
+        box.setContentsMargins(16, 14, 16, 14)
+        box.setSpacing(8)
+        heading = QLabel('日常陪伴')
+        heading.setObjectName('sectionTitle')
+        box.addWidget(heading)
+        self.company = QCheckBox('空闲时主动找我，完成待办后给我鼓励')
+        box.addWidget(self.company)
+        guide = QLabel('不需要摄像头、麦克风或键鼠感知。每天 8 点到 22 点，在专注和聊天之外邀请你。可在气泡里暂停到明天。')
+        guide.setObjectName('muted')
+        guide.setWordWrap(True)
+        box.addWidget(guide)
+        pace = QHBoxLayout()
+        pace.addWidget(QLabel('邀约频率'))
+        self.pace = QComboBox()
+        for key, (label, *_) in PACE.items():
+            self.pace.addItem(label, key)
+        pace.addWidget(self.pace, 1)
+        box.addLayout(pace)
+        self.routine = QCheckBox('根据本机计时记录，问问计划或提议休息')
+        self.small_talk = QCheckBox('偶尔聊聊轻松话题、猜个小谜题')
+        self.followup = QCheckBox('过一阵再问我最近聊过的学习难点')
+        for check in (self.routine, self.small_talk, self.followup):
+            box.addWidget(check)
+        disclosure = QLabel('难点跟进默认关闭。开启后只在本机暂存一个主题、时间和消息编号，不保存聊天原文。'
+                            '2 小时后才会问，48 小时失效。关闭跟进或清除长期记忆会撤下待跟进的主题。')
+        disclosure.setObjectName('muted')
+        disclosure.setWordWrap(True)
+        box.addWidget(disclosure)
+        self.company_status = QLabel()
+        self.company_status.setObjectName('statusBox')
+        self.company_status.setWordWrap(True)
+        box.addWidget(self.company_status)
+        self.company_resume = QPushButton('恢复今天的邀约')
+        self.company_resume.hide()
+        box.addWidget(self.company_resume)
+        preview = QHBoxLayout()
+        self.example_kind = QComboBox()
+        self.example_kind.setAccessibleName('日常陪伴预览情景')
+        for key, label in {**NAMES, 'done': '完成待办'}.items():
+            self.example_kind.addItem(label, key)
+        self.company_preview = QPushButton('预览气泡')
+        self.company_preview.setToolTip('使用虚构示例，预览不会启动计时或改变反馈偏好。')
+        preview.addWidget(self.example_kind, 1)
+        preview.addWidget(self.company_preview)
+        box.addLayout(preview)
+        return card
 
     def emit_activity_rules(self):
         self.activity_rules_changed.emit(self.activity_allow.text(), self.activity_distraction.text())

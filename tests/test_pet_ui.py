@@ -260,8 +260,12 @@ class PetInteractions(unittest.TestCase):
     def test_menu_plays_all_eleven_distinct_actions_and_returns_to_idle(self):
         frames=set()
         menu=next(action.menu() for action in self.c.tray_menu.actions() if action.text()=="互动动作")
-        self.assertEqual([action.text() for action in menu.actions()],list(ACTION_LABELS.values()))
-        for key,action in zip(ACTION_LABELS,menu.actions()):
+        wand, separator, *motions = menu.actions()
+        self.assertIs(wand, self.c.play_action)
+        self.assertEqual(wand.text(), "逗猫棒")
+        self.assertTrue(separator.isSeparator())
+        self.assertEqual([action.text() for action in motions],list(ACTION_LABELS.values()))
+        for key,action in zip(ACTION_LABELS,motions):
             action.trigger();APP.processEvents()
             self.assertEqual(self.c.pet.canvas.mood,key)
             frame=self.c.pet.canvas.grab().toImage()
@@ -269,6 +273,118 @@ class PetInteractions(unittest.TestCase):
         self.assertEqual(len(frames),11)
         self.c.pet.canvas.set_action("care",15);QTest.qWait(80)
         self.assertEqual(self.c.pet.canvas.mood,"idle")
+
+    def test_wand_button_and_escape_preserve_focus_lock_and_position(self):
+        c, pet = self.c, self.c.pet
+        c.timer.stop()
+        c.toggle_locked(True)
+        c.begin()
+        pet.dismiss_bubble()
+        for scale in (70, 100, 160):
+            pet.set_scale(scale)
+            buttons = [b.geometry() for b in (pet.chat_badge, pet.todo_badge, pet.play_badge, pet.badge)]
+            self.assertTrue(all(pet.dock_bg.geometry().contains(b) for b in buttons))
+            self.assertTrue(all(a.right() < b.left() for a, b in zip(buttons, buttons[1:])))
+        anchor = pet.foot_anchor()
+        round_id, deadline = c.session.round_id, c.session._deadline
+        self.click_canvas(self.point(138, 100))
+        QTest.mouseClick(pet.play_badge, Qt.MouseButton.LeftButton)
+        overlay = pet.desktop_play
+        self.assertTrue(pet.playing and overlay.timer.isActive())
+        self.assertEqual(overlay.geometry(), pet.screen().availableGeometry())
+        self.assertEqual(pet.windowOpacity(), 0.)
+        self.assertTrue(overlay.testAttribute(Qt.WidgetAttribute.WA_TranslucentBackground))
+        overlay.play.leave()
+        self.assertEqual(overlay.grab().toImage().pixelColor(1, 1).alpha(), 1)
+        idle = animations()['idle']
+        original = pet.canvas.mapToGlobal(QPointF(pet.canvas.width() * 300 / idle.width,
+                                                  pet.canvas.height() * idle.floor / idle.height))
+        start = overlay.mapToGlobal(QPointF(overlay.play.cat_x, overlay.play.floor) * overlay.factor)
+        self.assertLess((start - original).manhattanLength(), 1)
+        self.assertFalse(pet.canvas.isVisible() or pet.canvas._click_timer.isActive())
+        self.assertTrue(c.care_timing().occupied)
+        self.assertEqual(overlay.cursor().shape(), Qt.CursorShape.BlankCursor)
+        pos = QPoint(120, 180)
+        APP.processEvents()
+        QTest.mouseMove(overlay.windowHandle(), pos)
+        self.assertEqual(overlay.play.grip, QPointF(pos) / overlay.factor)
+        QTest.mouseClick(overlay, Qt.MouseButton.LeftButton, pos=pos)
+        self.assertGreater(overlay.play.flick, 0)
+        QTest.keyClick(overlay, Qt.Key.Key_Escape)
+        self.assertFalse(pet.playing or overlay.timer.isActive())
+        self.assertEqual(pet.windowOpacity(), 1.)
+        self.assertTrue(pet.canvas.isVisible() and pet.canvas._animation.isActive())
+        self.assertEqual(pet.canvas.cursor().shape(), Qt.CursorShape.PointingHandCursor)
+        self.assertEqual(pet.foot_anchor(), anchor)
+        self.assertEqual((c.session.round_id, c.session._deadline), (round_id, deadline))
+
+    def test_desktop_wand_dock_menu_and_shutdown(self):
+        c, pet = self.c, self.c.pet
+        pet.dismiss_bubble()
+        pet.dock_to_edge('right', hide=True, animate=False)
+        self.assertFalse(pet.play_badge.isVisible())
+        c.play_action.trigger()
+        overlay = pet.desktop_play
+        c.sync_menu()
+        self.assertEqual(c.play_action.text(), '收起逗猫棒')
+        c.play_action.trigger()
+        self.assertFalse(overlay.timer.isActive())
+        self.assertEqual(pet.canvas.peek_edge, 'right')
+        pet.expand_dock(animate=False)
+        pet.play_badge.click()
+        pet._maybe_tuck_dock()
+        self.assertFalse(pet._tuck_pending)
+        launch = pet.play_badge.mapToGlobal(pet.play_badge.rect().center())
+        QTest.mouseClick(overlay, Qt.MouseButton.LeftButton, pos=overlay.mapFromGlobal(launch))
+        self.assertFalse(pet.playing)
+        c.play_action.trigger()
+        QTest.mouseClick(overlay, Qt.MouseButton.RightButton)
+        self.assertFalse(pet.playing)
+        c.play_action.trigger()
+        pet.hide()
+        self.assertFalse(pet.playing or overlay.timer.isActive())
+        pet.show()
+        self.assertTrue(pet.canvas.isVisible())
+
+    def test_switching_windows_or_displays_releases_desktop_and_restores_bubble(self):
+        c, pet = self.c, self.c.pet
+        pet.say('日程到啦', 'remind', reminder=('r1', 'schedule_due'))
+        pet.play_badge.click()
+        APP.processEvents()
+        self.assertFalse(pet._bubble_timer.isActive())
+        finished = QSignalSpy(pet.desktop_play.finished)
+        c.panel.show()
+        c.panel.activateWindow()
+        QTest.qWait(50)
+        self.assertFalse(pet.playing)
+        self.assertEqual(finished.count(), 1)
+        self.assertEqual(pet.bubble.reminder_id, 'r1')
+        self.assertTrue(pet._bubble_timer.isActive())
+        pet.play_badge.click()
+        pet.schedule_screen_repair()
+        self.assertFalse(pet.playing)
+        self.assertEqual(finished.count(), 2)
+
+    def test_timer_finishes_during_play_and_returns_to_pet(self):
+        c = self.c
+        c.timer.stop()
+        c.begin('break')
+        c.pet.play_badge.click()
+        self.assertTrue(c.pet.playing)
+        c.session._deadline = c.session.clock() - 1
+        c.on_tick()
+        self.assertFalse(c.pet.playing)
+        self.assertTrue(c.pet.canvas.isVisible() and c.pet.bubble.isVisible())
+        self.assertIn("休息结束", c.pet.bubble.raw_text)
+
+    def test_reminder_returns_from_play_to_interactive_bubble(self):
+        pet = self.c.pet
+        pet.play_badge.click()
+        self.assertTrue(pet.playing)
+        pet.say('日程到啦', 'remind', reminder=('r1', 'schedule_due'))
+        self.assertFalse(pet.playing)
+        self.assertTrue(pet.bubble.isVisible())
+        self.assertEqual(pet.bubble.reminder_id, 'r1')
 
     def test_finished_head_rub_blends_into_matching_idle_pose(self):
         canvas=self.c.pet.canvas

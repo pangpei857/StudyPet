@@ -55,6 +55,8 @@ class ChatPanel(QWidget):
     sent=Signal()
     state_changed=Signal()
     turn_completed=Signal(str,str,str,bool)
+    local_turn_started=Signal(str)
+    local_turn_finished=Signal(object)
     conversation_reset=Signal()
 
     def __init__(self,store,context=None,can_apply=None,*,speech=None,memory_context=None,
@@ -576,11 +578,11 @@ class ChatPanel(QWidget):
         self.conversation_id=None;self._turns=[];self._turn_id=None;self.composer.clear();self.load_plan(None,None)
         self.refresh_conversations();self.render();self.status.setText('新对话准备好了。')
 
-    def open_support(self,method,event_id=''):
+    def open_support(self,method,event_id='',*,task=None):
         self.support_card.finish()
         self.tabs.setCurrentIndex(0)
         for button in self.quick_buttons:button.hide()
-        self.support_card.start(method,str(self.context().get('task') or ''),event_id)
+        self.support_card.start(method,str(self.context().get('task') or '') if task is None else task,event_id)
         self.render()
         self.composer.setFocus()
 
@@ -700,6 +702,7 @@ class ChatPanel(QWidget):
         identifier=self.chats.start_turn(self.conversation_id,text,purpose,self.config.model,
             session_id=local_context.get('session_id'),context_snapshot=local_context)
         if not identifier:self.status.setText(self.chats.error);self.state_changed.emit();return False
+        self.local_turn_started.emit(identifier)
         self._turn_id=identifier;self._answer='';self._purpose=purpose;self._testing=False
         self._tool_messages=list(messages);self._tool_round=0;self._active_key=key;self._turn_tool_names=[]
         self._turns=self.chats.turns(self.conversation_id)
@@ -723,6 +726,7 @@ class ChatPanel(QWidget):
                                    session_id=context.get('session_id'),context_snapshot=context)
         if not turn:
             self.status.setText(self.chats.error);self.state_changed.emit();return False
+        self.local_turn_started.emit(turn)
         outcome=self.local_responder(text,purpose=purpose) or {}
         answer=str(outcome.get('answer') or '我在这里陪着你呀。')
         receipts=list(outcome.get('receipts') or [])
@@ -760,6 +764,7 @@ class ChatPanel(QWidget):
                                    session_id=context.get('session_id'),context_snapshot=context)
         if not turn:
             self.status.setText(self.chats.error);self.state_changed.emit();return False
+        self.local_turn_started.emit(turn)
         outcome=self.local_command(action)
         if isinstance(outcome,dict):
             result=str(outcome.get('message',''))
@@ -822,9 +827,13 @@ class ChatPanel(QWidget):
 
     def finish_turn(self,status,answer,error=''):
         self.save_timer.stop();self.render_timer.stop()
+        finished_id=self._turn_id
         if self._turn_id:self.chats.update_turn(self._turn_id,answer,status,error)
         self._answer=answer;self._turn_id=None
         if self.conversation_id:self._turns=self.chats.turns(self.conversation_id)
+        if finished_id:
+            turn=next((t for t in reversed(self._turns) if t['id']==finished_id),None)
+            if turn:self.local_turn_finished.emit(turn)
         self.render();self.refresh_conversations();self.update_buttons()
 
     def on_tool_calls(self,partial_answer,calls,reasoning_text):

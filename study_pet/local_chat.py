@@ -121,7 +121,7 @@ def _try_tool_command(text, now, tool_executor, local_command, context, today_st
     if _PROGRESS_QUERY.match(text):
         stats = today_stats or {}
         completed = int(stats.get('completed', 0))
-        minutes = int(stats.get('minutes', 0))
+        minutes = int(stats['seconds']) // 60 if 'seconds' in stats else int(stats.get('minutes', 0))
         ctx = context or {}
         state = str(ctx.get('state') or '未开始')
         task = str(ctx.get('task') or '').strip()
@@ -200,6 +200,7 @@ def respond_offline(
     local_command=None,
     recent=(),
     selected='',
+    casual_turn=None,
 ):
     """Handle chat or task-planning locally with zero external API or LLM dependency."""
     now = now or datetime.now(LOCAL_ZONE)
@@ -288,6 +289,24 @@ def respond_offline(
             ans = f'{prefix}我在呢！{status_note} 可以直接跟我说设提醒、记待办、开专注，或者随便聊两句{tail}'
             mood = 'idle'
         return {'answer': ans, 'mood': mood, 'receipts': [], 'plan': None}
+
+    # A short invited exchange. Commands and study support above still take priority.
+    if casual_turn is not None and not re.search(r'[?？]|怎么|什么是|为什么|帮我|如何|请问', text):
+        if re.search(r'不想说|不想聊|没什么|没啥|不聊|没事', text):
+            answer = '好呀，安静待一会儿也挺好。我在这儿。'
+        elif casual_turn >= 2:
+            answer = '谢谢你跟我讲这些。剩下的时间，我们慢慢过。'
+        elif casual_turn == 1:
+            answer = '嗯，这一小段我听到了。还想说的话，慢慢来。'
+        elif re.search(r'朋友|同学|家人|室友|老师', text):
+            answer = '你最想记住和对方在一起的哪个瞬间？'
+        elif re.search(r'好吃|奶茶|咖啡|好香|甜点', text):
+            answer = '你这么一说，我都想凑过去闻一闻了。最喜欢的是哪一口？'
+        elif re.search(r'散步|阳光|晚霞|风景|下雨|天气|夕阳', text):
+            answer = '像是从今天截下来的一小幅画。如果给它起个名字，你会选什么？'
+        else:
+            answer = '我在听。这里面哪一点最值得单独讲讲？'
+        return {'answer': prefix + answer, 'mood': 'care', 'receipts': [], 'plan': None}
 
     # Open-ended fallback: warm, honest, and actionable
     ans = (
